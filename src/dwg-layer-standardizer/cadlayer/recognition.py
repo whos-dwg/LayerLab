@@ -5,10 +5,12 @@ These are suggestions, never approvals. Generic geometry is not an object label.
 from __future__ import annotations
 
 from collections import Counter
+import json
 import math
 import re
 import unicodedata
 
+from .contracts import convention_key, validate_standard
 
 # Explicit user conventions. Match whole names, not arbitrary substrings such as
 # RC-lighting, SITE-FURN or DOOR-TEXT. Canonical spelling comes from the standard.
@@ -93,7 +95,7 @@ def _result(row: dict, targets: list[dict], confidence: float, reason: str, meth
             "candidates": [{"target": name, "confidence": round(confidence, 2)} for name in sorted(unique)[:5]]}
 
 
-def name_suggestion(row: dict, targets: list[dict]) -> dict | None:
+def name_suggestion(row: dict, targets: list[dict], conventions: dict | None = None) -> dict | None:
     """Resolve exact names, approved conventions and whole suffix segments only."""
     targets = [target for target in targets if target["name"] != "0"]
     name = str(row["name"])
@@ -102,9 +104,13 @@ def name_suggestion(row: dict, targets: list[dict]) -> dict | None:
     exact = [target for target in targets if _norm(name) == _norm(target["name"])]
     if exact:
         return _result(row, exact, .99, "標準圖層名稱完全符合", "exact_name")
-    conventional = NAME_CONVENTIONS.get(_norm(name))
+    conventional = (NAME_CONVENTIONS.get(_norm(name)) if conventions is None
+                    else conventions.get(convention_key(name)))
     if conventional:
-        matching = [target for target in targets if _norm(target["name"]) == _norm(conventional)]
+        if conventions is None:
+            matching = [target for target in targets if _norm(target["name"]) == _norm(conventional)]
+        else:
+            matching = [target for target in targets if target["name"] == conventional]
         # A missing convention target must not silently fall back to another scope.
         return _result(row, matching, .97 if matching else 0,
                        "依使用者指定命名規則：" + name + " → " + conventional.upper() +
@@ -243,6 +249,7 @@ def content_suggestion(row: dict, targets: list[dict]) -> dict:
 
 def suggest_layers(inventory: dict, standard: dict) -> list[dict]:
     result = []
+    conventions = standard.get("recognition", {}).get("layer_conventions")
     for row in inventory.get("layers", []):
         name = str(row["name"])
         if row.get("protected") or name.upper() in ("0", "DEFPOINTS") or "|" in name:
@@ -250,7 +257,7 @@ def suggest_layers(inventory: dict, standard: dict) -> list[dict]:
                            "category": "protected", "reason": row.get("protected_reason") or "系統／XREF 保護圖層",
                            "match_method": "protected", "engine": "policy", "candidates": []})
             continue
-        suggestion = name_suggestion(row, standard["layers"]) or content_suggestion(row, standard["layers"])
+        suggestion = name_suggestion(row, standard["layers"], conventions) or content_suggestion(row, standard["layers"])
         if (row.get("total", 0) == 0 and suggestion["target"] is None and
                 suggestion["match_method"] not in ("user_convention", "semantic_name")):
             zero = [target for target in standard["layers"] if target["name"] == "0"]
@@ -260,3 +267,42 @@ def suggest_layers(inventory: dict, standard: dict) -> list[dict]:
                                      "empty_fallback")
         result.append(suggestion)
     return result
+
+
+def rule_suggestion_receipt(inventory: dict, standard: dict) -> dict:
+    return {"schema": "cad-layer-suggestions/v1", "engine": "rules",
+            "inventory_sha256": inventory.get("sha256"), "standard": standard,
+            "suggestions": suggest_layers(inventory, standard)}
+
+
+def main() -> None:
+    """Write the standalone adapter's legacy-compatible sidecar."""
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("inventory", type=Path)
+    parser.add_argument("standard", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    try:
+        inventory = json.loads(args.inventory.read_text(encoding="utf-8-sig"))
+        standard = validate_standard(json.loads(args.standard.read_text(encoding="utf-8-sig")))
+        receipt = rule_suggestion_receipt(inventory, standard)
+        # Preserve the field used by existing PowerShell review scripts.
+        for row in receipt["suggestions"]:
+            row["suggested_target"] = row["target"]
+        payload = json.dumps(receipt, ensure_ascii=False, indent=2) + "\n"
+        stream = args.output.open("x", encoding="utf-8", newline="\n")
+        try:
+            with stream:
+                stream.write(payload)
+        except OSError:
+            args.output.unlink(missing_ok=True)
+            raise
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

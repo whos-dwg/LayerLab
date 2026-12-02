@@ -7,27 +7,63 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
+from time import monotonic, sleep
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .engine import suggest
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-5-mini"
 MAX_BATCH = 30
+REQUEST_TIMEOUT = 180
+MAX_ATTEMPTS = 3
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+INVALID_BASE_URL = "模型服務網址須為完整的 HTTPS URL，且不包含帳密、查詢或片段。"
+
+
+class NoModelRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+MODEL_HTTP = build_opener(NoModelRedirect())
+
+
+def validated_base_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(INVALID_BASE_URL) from exc
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+            or parts.password is not None or "?" in value or "#" in value or "\\" in value
+            or port == 0 or any(character.isspace() or ord(character) < 32 for character in value)):
+        raise ValueError(INVALID_BASE_URL)
+    return value
 
 
 def configuration() -> dict[str, Any]:
     key = os.environ.get("OPENAI_API_KEY", "").strip()
+    base_url = None
+    error = None
+    try:
+        base_url = validated_base_url(os.environ.get("CADLAYER_AI_BASE_URL", DEFAULT_BASE_URL))
+    except ValueError as exc:
+        error = str(exc)
     return {
-        "available": bool(key),
+        "available": bool(key and base_url),
         "provider": "openai-responses",
         "model": os.environ.get("CADLAYER_AI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
-        "base_url": os.environ.get("CADLAYER_AI_BASE_URL", DEFAULT_BASE_URL).rstrip("/"),
+        "base_url": base_url,
+        "configuration_error": error,
         "sends_original_drawing": False,
         "evidence_only": True,
     }
@@ -115,8 +151,8 @@ def _geometry_summary(preview: Any) -> dict[str, Any]:
             "aspect_ratio": round(width / height, 3), "uniform_scale": True, "normalized_samples": normalized}
 
 
-def _layer_evidence(row: dict[str, Any]) -> dict[str, Any]:
-    return {
+def _layer_evidence(row: dict[str, Any], include_text_samples: bool = False) -> dict[str, Any]:
+    evidence = {
         "name": row.get("name"),
         "properties": {"aci": (row.get("color") or {}).get("aci"), "linetype": row.get("linetype"),
                        "lineweight": row.get("lineweight"), "plot": row.get("plot")},
@@ -127,10 +163,12 @@ def _layer_evidence(row: dict[str, Any]) -> dict[str, Any]:
         "block_names": _bounded_dict(row.get("block_names")),
         "block_definition_names": _bounded_dict(row.get("block_definition_names")),
         "attribute_tags": _bounded_dict(row.get("attribute_tags")),
-        "attribute_value_samples": _bounded_samples(row.get("attribute_value_samples")),
-        "text_value_samples": _bounded_samples(row.get("text_value_samples")),
         "geometry": _geometry_summary(row.get("preview")),
     }
+    if include_text_samples:
+        evidence["attribute_value_samples"] = _bounded_samples(row.get("attribute_value_samples"))
+        evidence["text_value_samples"] = _bounded_samples(row.get("text_value_samples"))
+    return evidence
 
 
 def _response_schema() -> dict[str, Any]:
@@ -170,28 +208,68 @@ def _extract_output_text(response: dict[str, Any]) -> str:
     raise ValueError("模型回應缺少 structured output text。")
 
 
-def _request_batch(layers: list[dict[str, Any]], standard: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+def _retry_delay(retry_after: str, attempt: int) -> float:
+    if retry_after:
+        try:
+            if retry_after.isascii() and retry_after.isdigit():
+                return float(retry_after)
+            when = parsedate_to_datetime(retry_after)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return float(2 ** attempt)
+
+
+def _read_model_response(request: Request) -> dict[str, Any]:
+    deadline = monotonic() + REQUEST_TIMEOUT
+    for attempt in range(MAX_ATTEMPTS):
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            raise ValueError("模型服務未在期限內回應。")
+        try:
+            with MODEL_HTTP.open(request, timeout=timeout) as result:
+                return json.loads(result.read().decode("utf-8"))
+        except HTTPError as exc:
+            code = exc.code
+            delay = _retry_delay(exc.headers.get("Retry-After", ""), attempt) if exc.headers else float(2 ** attempt)
+            exc.close()
+            if 300 <= code < 400:
+                raise ValueError("模型服務要求重新導向。請將模型服務網址設定為最終的 HTTPS 端點。") from exc
+            if (code not in RETRYABLE_STATUS or attempt == MAX_ATTEMPTS - 1
+                    or delay > 10 or delay >= deadline - monotonic()):
+                raise ValueError(f"模型服務回應 HTTP {code}。") from exc
+        except (URLError, TimeoutError) as exc:
+            raise ValueError("無法連線模型服務或等候回應逾時。") from exc
+        sleep(delay)
+    raise AssertionError("Unexpected model retry state")
+
+
+def _request_batch(layers: list[dict[str, Any]], standard: dict[str, Any],
+                   include_text_samples: bool = False) -> tuple[list[dict[str, Any]], str]:
     config = configuration()
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
         raise ValueError("尚未設定 OPENAI_API_KEY，模型判定目前不可用。")
+    if config["configuration_error"]:
+        raise ValueError(config["configuration_error"])
     target_rows = [{"name": row.get("name"), "category": row.get("category", ""),
                     "aliases": row.get("aliases", [])} for row in standard.get("layers", []) if row.get("name") != "0"]
     input_data = {"approved_standard": {"name": standard.get("name"), "version": standard.get("version"),
                                          "allowed_targets": target_rows},
-                  "source_layers": [_layer_evidence(row) for row in layers]}
+                  "source_layers": [_layer_evidence(row, include_text_samples) for row in layers]}
     instructions = (
         "You are an architectural CAD layer classifier. Infer semantics from all supplied evidence, not name similarity alone. "
-        "Choose targets only from approved_standard.allowed_targets. Treat block names, text samples, object composition, context counts, "
+        "Choose targets only from approved_standard.allowed_targets. Treat block names, object composition, context counts, "
         "and normalized geometry as evidence. Exact/whole-segment standard suffix matches and explicit user conventions "
-        "are resolved locally before this request: rc and RC牆 -> A-WALL; SITE, 挑空 and TEXT -> A-TEXT; "
-        "unscoped DOOR -> A-DOOR and HATCH -> A-HATCH when those targets exist. Preserve explicit discipline prefixes. "
+        "are resolved locally before this request. Preserve explicit discipline prefixes. "
         "For remaining layers inspect actual shape composition, closed/open outlines, curves, block names and their counts; "
         "do not equate a generic line or rectangle with a wall, column or door. Anonymous/generated block names are not semantic evidence. "
         "A single meaningful block among many unknown blocks cannot label a whole layer. Samples may be incomplete. "
         "If evidence conflicts or is weak, return target null and status ambiguous or unknown; do not force coverage. "
         "Never classify protected system/XREF layers; they are excluded from this request. Provide concise Traditional Chinese reasons."
     )
+    if include_text_samples:
+        instructions += " Use the supplied text and block attribute values as additional evidence."
     body = {
         "model": config["model"], "store": False, "instructions": instructions,
         "input": json.dumps(input_data, ensure_ascii=False, separators=(",", ":")),
@@ -200,14 +278,7 @@ def _request_batch(layers: list[dict[str, Any]], standard: dict[str, Any]) -> tu
     }
     request = Request(f"{config['base_url']}/responses", data=json.dumps(body).encode("utf-8"), method="POST",
                       headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
-    try:
-        with urlopen(request, timeout=180) as result:
-            response = json.loads(result.read().decode("utf-8"))
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[-2000:]
-        raise ValueError(f"模型服務回應 HTTP {exc.code}：{detail}") from exc
-    except URLError as exc:
-        raise ValueError(f"無法連線模型服務：{exc.reason}") from exc
+    response = _read_model_response(request)
     parsed = json.loads(_extract_output_text(response))
     suggestions = parsed.get("suggestions")
     if not isinstance(suggestions, list):
@@ -215,7 +286,8 @@ def _request_batch(layers: list[dict[str, Any]], standard: dict[str, Any]) -> tu
     return suggestions, str(response.get("id", ""))
 
 
-def semantic_suggest(inventory: dict[str, Any], standard: dict[str, Any]) -> dict[str, Any]:
+def semantic_suggest(inventory: dict[str, Any], standard: dict[str, Any],
+                     include_text_samples: bool = False) -> dict[str, Any]:
     allowed = {str(row.get("name")) for row in standard.get("layers", []) if row.get("name") != "0"}
     local = suggest(inventory, standard)
     resolved = {row["source"]: row for row in local if row["status"] == "protected" or
@@ -226,7 +298,7 @@ def semantic_suggest(inventory: dict[str, Any], standard: dict[str, Any]) -> dic
     response_ids: list[str] = []
     for offset in range(0, len(active), MAX_BATCH):
         batch = active[offset:offset + MAX_BATCH]
-        rows, response_id = _request_batch(batch, standard)
+        rows, response_id = _request_batch(batch, standard, include_text_samples)
         received.extend(rows)
         if response_id:
             response_ids.append(response_id)
@@ -244,7 +316,8 @@ def semantic_suggest(inventory: dict[str, Any], standard: dict[str, Any]) -> dic
         result = by_source.get(source)
         if result is None:
             normalized.append({"source": source, "target": None, "confidence": 0, "status": "unknown",
-                               "category": "unknown", "reason": "模型未回傳此來源圖層。", "candidates": []})
+                               "category": "unknown", "reason": "模型未回傳此來源圖層。", "candidates": [],
+                               "engine": "semantic-model"})
             continue
         target = result.get("target")
         candidates = [{**candidate, "confidence": confidence(candidate.get("confidence"))}
@@ -271,6 +344,7 @@ def semantic_suggest(inventory: dict[str, Any], standard: dict[str, Any]) -> dic
     return {"schema": "cad-layer-suggestions/v1", "engine": "semantic-model" if active else "rules",
             "model": config["model"], "provider": config["provider"], "source_sha256": inventory.get("sha256"),
             "standard": {"name": standard.get("name"), "version": standard.get("version")},
-            "transmission": {"original_drawing": False, "bounded_inventory_evidence": True},
+            "transmission": {"original_drawing": False, "bounded_inventory_evidence": bool(active),
+                             "text_and_attribute_values": bool(active and include_text_samples)},
             "response_ids": response_ids, "created_at": datetime.now(timezone.utc).isoformat(),
             "suggestions": normalized}

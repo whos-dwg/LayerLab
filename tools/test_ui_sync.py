@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -171,6 +172,29 @@ class SyncTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "allowlist"):
                 S.deploy(self.target, {path:b"overwrite"}, "rev", lambda:None)
 
+    def test_runtime_dependencies_publish_together_and_preserve_custom_files(self):
+        repo = self.repository()
+        engine = "cadlayer/engine.py"
+        previous = b"# previous tracked runtime\n"
+        (repo / S.PACKAGE / engine).write_bytes(previous)
+        self.commit(repo, "tracked runtime baseline")
+        for name in S.RUNTIME_FILES:
+            target = repo / S.PACKAGE / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / S.PACKAGE / name, target)
+        self.commit(repo, "new runtime with native runner")
+
+        with self.assertRaisesRegex(ValueError, "local changes"):
+            S.sync(repo, self.target)
+        self.assertEqual((self.target / "ui/app.js").read_bytes(), b"old app")
+        self.assertEqual((self.target / engine).read_bytes(), b"custom CAD engine")
+
+        (self.target / engine).write_bytes(previous)
+        result = S.sync(repo, self.target)
+        self.assertTrue(set(S.RUNTIME_FILES) <= set(result["changed"]))
+        for name in S.RUNTIME_FILES:
+            self.assertEqual((self.target / name).read_bytes(), self.command(repo, "show", "HEAD:" + S.PACKAGE + "/" + name))
+
     def test_verified_result_endpoint_is_in_the_controlled_deployment(self):
         self.assertIn("cadlayer/app.py", S.BACKEND_FILES)
         payload = {"cadlayer/app.py": b"value = 1\n"}
@@ -183,6 +207,48 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Another"):
             S.deploy(self.target, {"ui/index.html":b"new"}, "rev", lambda:None)
         self.assertEqual((self.target / "ui/index.html").read_bytes(), b"old index")
+
+    def test_live_pid_is_preserved_and_dead_pid_allows_deployment(self):
+        lock = self.target / ".layerlab-sync.lock"
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            lock.write_text(str(child.pid))
+            with self.assertRaisesRegex(ValueError, "Another"):
+                with S.deployment_lock(self.target):
+                    self.fail("Concurrent deployment acquired the lock")
+            self.assertEqual(int(lock.read_text()), child.pid)
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+        with S.deployment_lock(self.target):
+            self.assertEqual(int(lock.read_text()), os.getpid())
+            with self.assertRaisesRegex(ValueError, "Another"):
+                with S.deployment_lock(self.target):
+                    self.fail("The OS guard allowed a second lock")
+        self.assertFalse(lock.exists())
+
+    def test_runtime_only_commit_syncs_without_node_but_changed_ui_requires_it(self):
+        repo = self.repository()
+        S.sync(repo, self.target)
+        ui = self.target / "ui/app.js"
+        installed = ui.read_bytes()
+        for asset in S.UI_FILES:
+            installed_asset = self.target / "ui" / asset
+            content = installed_asset.read_bytes().replace(b"\r\n", b"\n")
+            installed_asset.write_bytes(content.replace(b"\n", b"\r\n"))
+        backend = repo / S.PACKAGE / "cadlayer/app.py"
+        backend.write_bytes(backend.read_bytes() + b"\n# server-only update\n")
+        self.commit(repo, "backend only")
+        which = shutil.which
+        with patch.object(S.shutil, "which", side_effect=lambda command: None if command == "node" else which(command)):
+            result = S.sync(repo, self.target)
+            self.assertIn("cadlayer/app.py", result["changed"])
+            self.assertEqual(ui.read_bytes(), installed)
+            (repo / S.PACKAGE / "ui/app.js").write_bytes(installed + b"\n// UI change\n")
+            self.commit(repo, "updated UI")
+            with self.assertRaisesRegex(ValueError, "Node.js is required"):
+                S.sync(repo, self.target)
+            self.assertEqual(ui.read_bytes(), installed)
 
     def test_missing_configured_standard_stops_instead_of_using_demo(self):
         (self.target / S.CONFIG).write_text(json.dumps({"source_repo":str(self.root), "standard_path":str(self.root / "missing.json")}))

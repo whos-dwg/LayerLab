@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "src/dwg-layer-standardizer/integrations/autocad-2026-native"
 sys.path.insert(0, str(ROOT / "src/dwg-layer-standardizer"))
 
-from cadlayer.native import completed_dws, convert_dwg
+from cadlayer.native import _format_native_error, completed_dws, convert_dwg
 
 
 class DwsContractTests(unittest.TestCase):
@@ -74,9 +74,10 @@ class DwsContractTests(unittest.TestCase):
         self.assertIn("prepare-dws-validation.generated.scr", self.script)
         self.assertIn("load-dws.generated.lsp", self.script)
         self.assertIn("run-full-autocad-dws-load.ps1", self.script)
-        self.assertIn("AutoCAD 2026\\acad.exe", self.script)
+        self.assertIn("Join-Path $autoCadRoot 'acad.exe'", self.script)
         self.assertIn('command "_.QSAVE"', self.script)
-        self.assertIn("GetActiveObject('AutoCAD.Application.25.1')", self.desktop_loader)
+        self.assertIn("GetActiveObject($autoCadProgId)", self.desktop_loader)
+        self.assertIn("LAYERLAB_AUTOCAD_PROGID", self.desktop_loader)
         self.assertIn("RPC_E_CALL_REJECTED", self.desktop_loader)
         self.assertIn("RPC_E_SERVERCALL_RETRYLATER", self.desktop_loader)
         self.assertIn("Invoke-AutoCadCom", self.desktop_loader)
@@ -140,6 +141,30 @@ class DwsContractTests(unittest.TestCase):
             self.assertEqual(len(archived), 1)
             self.assertEqual((archived[0] / "native-writer.trace.log").read_text(encoding="utf-8"), "crashed")
             self.assertTrue((folder / "native-convert-input" / "approved-mapping.json").is_file())
+
+    def test_desktop_loader_falls_back_to_owned_background_acad_with_forced_cleanup(self):
+        self.assertIn("-AutoCadExe $fullAutoCad", self.script)
+        self.assertIn("Invoke-StandaloneAutoCadDwsLoad", self.desktop_loader)
+        self.assertIn("-WindowStyle Minimized", self.desktop_loader)
+        self.assertIn("ExecutionMode = 'standalone_background'", self.desktop_loader)
+        self.assertIn("ExecutionMode = 'attached_desktop'", self.desktop_loader)
+        self.assertIn('$process.Kill()', self.desktop_loader)
+        self.assertIn('(command "_.QUIT" "_N")', self.desktop_loader)
+
+    def test_native_error_formatter_strips_powershell_noise_and_translates_dws_errors(self):
+        raw = (
+            "A running AutoCAD desktop session (AutoCAD.Application.25.1) is required.\n"
+            "At fixture/run-full-autocad-dws-load.ps1:69 char:9\n"
+            "+         throw \"A running AutoCAD desktop session\"\n"
+            "+         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n"
+            "    + CategoryInfo          : OperationStopped: (x:String) [], RuntimeException\n"
+            "    + FullyQualifiedErrorId : A running AutoCAD desktop session\n"
+        )
+        formatted = _format_native_error(1, raw)
+        self.assertIn("無法連線到本機 AutoCAD 2026", formatted)
+        self.assertNotIn("~~~~", formatted)
+        self.assertNotIn("CategoryInfo", formatted)
+        self.assertNotIn("FullyQualifiedErrorId", formatted)
 
 
 if __name__ == "__main__":

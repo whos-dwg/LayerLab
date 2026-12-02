@@ -9,6 +9,8 @@
 node_modules/
 .env
 **/.layerlab-sync.json
+**/.layerlab-sync.lock
+**/.layerlab-sync.guard
 .env.*
 !.env.example
 *.log

@@ -2,8 +2,52 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 PROTECTED = {"0", "DEFPOINTS"}
+LAYER_LINEWEIGHTS = {-3, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53,
+                     60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211}
+
+
+def convention_key(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def validate_recognition(data, layers):
+    fields = {"layer_conventions", "object_targets", "object_existing_prefix", "object_ceiling_terms"}
+    if not isinstance(data, dict) or data.keys() - fields:
+        raise ValueError("recognition 須包含已支援的判讀設定。")
+    target_names = {row["name"] for row in layers if row["name"] != "0"}
+    targets = {}
+    for name in target_names:
+        key = convention_key(name)
+        targets[key] = None if key in targets else name
+    clean = dict(data)
+    for field in ("layer_conventions", "object_targets"):
+        if field not in data:
+            continue
+        mappings = data[field]
+        if not isinstance(mappings, dict):
+            raise ValueError(f"recognition.{field} 須為名稱對照物件。")
+        checked = {}
+        for source, target in mappings.items():
+            key = convention_key(source) if isinstance(source, str) else ""
+            canonical = None
+            if isinstance(target, str):
+                canonical = target if target in target_names else targets.get(convention_key(target))
+            if not key or len(source) > 255 or key in checked or canonical is None:
+                raise ValueError(f"recognition.{field} 有重複／空白來源，或目標不唯一／不在核准標準：{source!r}")
+            checked[key] = canonical
+        clean[field] = checked
+    if "object_existing_prefix" in data:
+        prefix = data["object_existing_prefix"]
+        if not isinstance(prefix, str) or len(prefix) > 255:
+            raise ValueError("recognition.object_existing_prefix 須為字串。")
+    if "object_ceiling_terms" in data:
+        terms = data["object_ceiling_terms"]
+        if not isinstance(terms, list) or any(not isinstance(term, str) or not term.strip() or len(term) > 255 for term in terms):
+            raise ValueError("recognition.object_ceiling_terms 須為非空白字串的清單。")
+    return clean
 
 
 def validate_standard(data: dict) -> dict:
@@ -20,9 +64,9 @@ def validate_standard(data: dict) -> dict:
             raise ValueError(f"重複或保護的目標圖層：{name}")
         seen.add(name.upper())
         aci, lineweight = raw.get("aci", 7), raw.get("lineweight", -3)
-        if not isinstance(aci, int) or not 1 <= aci <= 255:
+        if type(aci) is not int or not 1 <= aci <= 255:
             raise ValueError(f"{name}: ACI 必須是 1–255")
-        if not isinstance(lineweight, int) or lineweight < -3 or lineweight > 211:
+        if type(lineweight) is not int or lineweight not in LAYER_LINEWEIGHTS:
             raise ValueError(f"{name}: 無效線寬")
         linetype = raw.get("linetype", "CONTINUOUS")
         if not isinstance(linetype, str) or not linetype.strip():
@@ -30,8 +74,11 @@ def validate_standard(data: dict) -> dict:
         clean.append({"name": name, "aci": aci, "linetype": linetype, "lineweight": lineweight,
                       "plot": bool(raw.get("plot", True)), "category": str(raw.get("category", "")),
                       "aliases": [str(a) for a in raw.get("aliases", []) if isinstance(a, str)][:50]})
-    return {"schema": "cad-layer-standard/v1", "name": str(data.get("name", "Unnamed Standard")),
-            "version": str(data.get("version", "1.0.0")), "layers": clean}
+    standard = {"schema": "cad-layer-standard/v1", "name": str(data.get("name", "Unnamed Standard")),
+                "version": str(data.get("version", "1.0.0")), "layers": clean}
+    if "recognition" in data:
+        standard["recognition"] = validate_recognition(data["recognition"], clean)
+    return standard
 
 
 def verify_actions(inventory: dict, standard: dict, actions: list[dict]):

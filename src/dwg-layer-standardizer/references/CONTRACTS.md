@@ -45,6 +45,12 @@ The tested AutoCAD 2026 native scanner also supplies `attribute_tags`, bounded `
 
 ACI 1–255, lineweight in 1/100 mm; negative values are DXF default codes. Non-continuous target linetypes must already exist in the source DXF. The included sample standard is not the user's drawing standard.
 
+An optional `recognition` object customizes suggestions. The settings are independent.
+
+- `layer_conventions` maps a complete source-layer name to a listed, nonzero target layer. When present it replaces the built-in whole-name conventions. An empty object disables those conventions. Exact standard names still take precedence.
+- `object_existing_prefix` and `object_ceiling_terms` set the source name prefix and substrings used to select existing-building and ceiling scope in the object CLI. Defaults are `"0_"` and `["天花"]`. An empty string or list disables the corresponding scope hint.
+- `object_targets` maps built-in object target names to listed, nonzero targets, for example `{"LA-text": "PROJECT-NOTES"}`. Each override applies after object evidence and protection checks. Target name matching for these mappings uses Unicode-normalized, case-insensitive lookup and stores the standard's spelling.
+
 ## Mapping draft: `cad-layer-mapping/v1`
 
 Action per source layer:
@@ -69,18 +75,11 @@ Standards may include the system destination `0`; `DEFPOINTS` and XREF-dependent
 - Missing Autodesk engine for `.dwg` → `BLOCKED_NATIVE_DWG_ADAPTER`.
 - Invalid mapping, changed source, unsupported linetype, failed save/reopen → `FAIL_CLOSED`.
 
-## Native suggestions: `cad-layer-suggestions/v1`
-
-Each source layer includes `status`, `category`, `confidence`, `suggested_target`, `reason`, `evidence`, and up to five `candidates`. Candidate rows include a target, confidence, reason, target-category provenance, and whether the match is an exact standard name or alias.
-
-- `suggested`: one candidate clears the threshold without a near tie.
-- `ambiguous`: multiple non-exact candidates are within 0.02 of the top score; no target is selected.
-- `unknown`: the evidence remains below the selection threshold.
-- `protected`: system or XREF-dependent layer; keep only.
+## Suggestions: `cad-layer-suggestions/v1`
 
 Suggestions are review evidence, never approval. Native conversion still requires an approved mapping covering every source layer.
 
-The workbench and unified Python CLI use the same name/content rules for both DWG and DXF inventories. These suggestion rows use `target` and add `match_method` (`exact_name`, `exact_alias`, `user_convention`, `standard_suffix`, `content_evidence`, `conflicting_evidence`, `insufficient_evidence`, or `protected`) plus a per-row `engine`. Whole suffix segments preserve an explicit discipline prefix; unscoped matches prefer the architectural A target when present. Multiple matching uses remain ambiguous. User conventions are target-constrained and are not approvals. Raw scanner evidence files retain their native format.
+The workbench, unified Python CLI and standalone native scan with `-Standard` use the same name/content rules. Suggestion rows carry `target`, status, confidence, reason, candidates, `match_method` and a per-row `engine`. Whole suffix segments preserve explicit discipline prefixes. Unscoped matches prefer the architectural A target when present. Multiple matching uses remain ambiguous. Native sidecars include `suggested_target` as an alias of `target` for existing review scripts. Raw scanner evidence files retain their native format.
 
 Semantic requests omit protected layers and already resolved direct name matches. Mixed receipts distinguish local rules from model rows. An uncertain model status, score below 0.65, or competing candidate within 0.05 leaves `target` null. Scores express matching strength, not calibrated probabilities. Geometry evidence uses one uniform scale and retains centers, arc angles, closure, bulge and truncation flags.
 
@@ -97,6 +96,24 @@ Compatibility workflow:
 
 Input: `SourceDxf` + `InventoryJson` + `StandardJson` + `ApprovedMapping`.
 Output: `StandardizedDxf` + `MappingJson` + `ValidationJson`.
+
+## Local workbench API
+
+The HTTP service accepts the loopback hosts `127.0.0.1`, `localhost` and `[::1]`. Browser writes use same-origin request headers. Local HTTP clients without browser headers read `GET /api/session` and pass the returned `token` in `X-LayerLab-Token` on writes. These checks protect against cross-site browser writes. Local processes that can reach the loopback service are trusted.
+
+`POST /api/jobs/{job_id}/convert` accepts an optional UUID query parameter `run_id`. The server assigns a UUID when omitted and rejects reuse of a reserved run ID. Use the same ID with `GET /api/jobs/{job_id}/result?run_id={run_id}` to recover a verified result after a response is lost. The result supplies the download prefix and, for DWG, the DWS endpoint for that conversion.
+
+`GET /api/jobs/{job_id}/result` without a run ID opens the latest verified result for the job. Downloads from jobs created before run IDs were introduced still use their original URLs.
+
+`GET /api/jobs/{job_id}/runs/{run_id}` reports `running`, `failed` or `verified` for the exact conversion. A verified response includes its result. A failed or unknown conversion has no downloadable result. DWS requests for versioned jobs must specify the verified `run_id` using the endpoint in that result. Jobs with only a legacy output still accept their legacy DWS URL.
+
+`GET /api/jobs/{job_id}/inventory` returns layer evidence. `POST /api/jobs/{job_id}/suggest` accepts a standard and reads that evidence from the saved workbench job. The native object CLI can request `objects.json`, which carries `cad-object-inventory/v1` evidence and its source SHA-256. A native adapter busy response returns HTTP 409.
+
+`POST /api/scan` copies the uploaded file to the job directory in bounded chunks. The 250 MB limit and empty-file validation apply while copying.
+
+`GET /api/workspace/cleanup` previews identified jobs idle for 30 days. `POST /api/workspace/cleanup` accepts confirmed `job_ids` and returns `removed`, `skipped` and `failed` job ID lists. When removal fails, `retained_paths` lists the remaining directories by job ID. The service rechecks age, activity, artifact ownership and trust recovery before removing anything. Cleanup runs on demand.
+
+`POST /api/jobs/{job_id}/semantic-suggest` accepts the standard and optional Boolean `include_text_samples`, which defaults to `false`. The resulting transmission record indicates whether original text and block attribute-value samples were included. The configured model endpoint requires HTTPS and is used directly. Redirect responses are rejected.
 
 ## Native DWG validation: `dwg-layer-validation/v1`
 

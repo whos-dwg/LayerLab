@@ -101,10 +101,8 @@ def run_scan(args: argparse.Namespace) -> None:
     else:
         from cadlayer.engine import scan_dxf
         inventory = scan_dxf(source, str(uuid.uuid4()))
-    from cadlayer.engine import suggest
-    proposals = {"schema": "cad-layer-suggestions/v1", "engine": "rules",
-                 "inventory_sha256": inventory.get("sha256"), "standard": standard,
-                 "suggestions": suggest(inventory, standard)}
+    from cadlayer.recognition import rule_suggestion_receipt
+    proposals = rule_suggestion_receipt(inventory, standard)
     write_new(args.out / "inventory.json", inventory)
     write_new(args.out / "suggestions.json", proposals)
     print((args.out / "inventory.json").resolve())
@@ -112,16 +110,13 @@ def run_scan(args: argparse.Namespace) -> None:
 
 
 def run_suggest(args: argparse.Namespace) -> None:
-    from cadlayer.engine import suggest
+    from cadlayer.recognition import rule_suggestion_receipt
     inventory = load_json(args.inventory)
     standard = validate_standard(load_json(args.standard))
     if args.out.exists():
         raise ValueError("Output folder already exists; use a new review folder.")
     args.out.mkdir(parents=True, exist_ok=False)
-    write_new(args.out / "suggestions.json", {
-        "schema": "cad-layer-suggestions/v1", "inventory_sha256": inventory.get("sha256"),
-        "standard": standard, "suggestions": suggest(inventory, standard),
-    })
+    write_new(args.out / "suggestions.json", rule_suggestion_receipt(inventory, standard))
     print((args.out / "suggestions.json").resolve())
 
 

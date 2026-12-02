@@ -11,14 +11,13 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
-import re
 import uuid
 
 import ezdxf
 
+from .contracts import PROTECTED, validate_standard, verify_actions
 from .recognition import suggest_layers
 
-PROTECTED = {"0", "DEFPOINTS"}
 SCAN_TYPES = ("LINE", "LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "INSERT", "TEXT", "MTEXT", "DIMENSION", "HATCH", "LEADER", "MLEADER", "ELLIPSE", "SPLINE")
 GEOM_TYPES = {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "ELLIPSE", "SPLINE"}
 
@@ -78,12 +77,15 @@ def scan_dxf(path: Path, job_id: str | None = None) -> dict:
         raise ValueError("此讀取引擎僅支援 DXF。DWG 必須透過 AutoCAD 2026 接入層讀取。")
     doc = ezdxf.readfile(path)
     stats = defaultdict(lambda: {"model": 0, "paper": 0, "block": 0, "types": Counter(), "override": 0, "samples": [], "blocks": Counter()})
+    spellings = {}
     total = 0
 
     def add(e: Any, context: str):
         nonlocal total
         name = str(e.dxf.get("layer", "0"))
-        row = stats[name]
+        key = doc.layers.key(name)
+        spellings.setdefault(key, name)
+        row = stats[key]
         row[context] += 1
         row["types"][e.dxftype()] += 1
         row["override"] += int(_entity_override(e))
@@ -111,7 +113,7 @@ def scan_dxf(path: Path, job_id: str | None = None) -> dict:
     layers = []
     for layer in doc.layers:
         name = str(layer.dxf.name)
-        st = stats[name]
+        st = stats[doc.layers.key(name)]
         flags = int(layer.dxf.get("flags", 0))
         reason = protected_reason(name)
         layers.append({
@@ -124,9 +126,10 @@ def scan_dxf(path: Path, job_id: str | None = None) -> dict:
             "block_names": dict(st["blocks"]), "preview": st["samples"],
             "protected": bool(reason), "protected_reason": reason,
         })
-    listed = {r["name"] for r in layers}
-    for name in stats.keys() - listed:
-        st = stats[name]
+    listed = {doc.layers.key(r["name"]) for r in layers}
+    for key in stats.keys() - listed:
+        name = spellings[key]
+        st = stats[key]
         reason = protected_reason(name)
         layers.append({"name": name, "color": {"aci": 7, "true_color": None},
                        "linetype": "UNKNOWN", "lineweight": -3, "plot": True, "locked": False, "frozen": False, "off": False,
@@ -145,37 +148,6 @@ def scan_dxf(path: Path, job_id: str | None = None) -> dict:
     return {"schema": "cad-layer-inventory/v1", "job_id": job_id or str(uuid.uuid4()), "filename": path.name,
             "filetype": "DXF", "sha256": digest_file(path), "can_convert": True,
             "layers": layers, "total_entities": total, "warnings": warnings}
-
-
-def validate_standard(data: dict) -> dict:
-    if not isinstance(data, dict) or not isinstance(data.get("layers"), list) or not data["layers"]:
-        raise ValueError("標準檔須為 JSON，且包含非空的 layers 清單。")
-    seen = set()
-    clean = []
-    for raw in data["layers"]:
-        if not isinstance(raw, dict):
-            raise ValueError("layers 的每一列必須是物件。")
-        name = raw.get("name")
-        if not isinstance(name, str) or not name.strip() or len(name) > 255 or re.search(r'[<>/\\":;?*|=,]', name):
-            raise ValueError(f"不合法標準圖層名稱：{name!r}")
-        if name.upper() == "DEFPOINTS" or name.upper() in seen:
-            raise ValueError(f"重複或保護的目標圖層：{name}")
-        seen.add(name.upper())
-        aci = raw.get("aci", 7)
-        lineweight = raw.get("lineweight", -3)
-        if not isinstance(aci, int) or not 1 <= aci <= 255:
-            raise ValueError(f"{name}: ACI 必須是 1–255")
-        if not isinstance(lineweight, int) or lineweight < -3 or lineweight > 211:
-            raise ValueError(f"{name}: 無效線寬")
-        linetype = raw.get("linetype", "CONTINUOUS")
-        if not isinstance(linetype, str) or not linetype.strip():
-            raise ValueError(f"{name}: 無效線型")
-        clean.append({"name": name, "aci": aci, "linetype": linetype,
-                      "lineweight": lineweight, "plot": bool(raw.get("plot", True)),
-                      "category": str(raw.get("category", "")),
-                      "aliases": [str(a) for a in raw.get("aliases", []) if isinstance(a, str)][:50]})
-    return {"schema": "cad-layer-standard/v1", "name": str(data.get("name", "Unnamed Standard")),
-            "version": str(data.get("version", "1.0.0")), "layers": clean}
 
 
 def suggest(inventory: dict, standard: dict) -> list[dict]:
@@ -207,41 +179,6 @@ def _entity_signature(doc: Any) -> dict:
     return {k: sha256(repr(sorted(v)).encode()).hexdigest() for k, v in groups.items()}
 
 
-def verify_actions(inventory: dict, standard: dict, actions: list[dict]) -> tuple[dict[str, str], list[dict]]:
-    clean = validate_standard(standard)
-    allowed = {l["name"] for l in clean["layers"]}
-    originals = {l["name"]: l for l in inventory["layers"]}
-    indexed: dict[str, dict] = {}
-    for action in actions:
-        if not isinstance(action, dict) or action.get("source") not in originals:
-            raise ValueError("映射中含有未知來源圖層。")
-        src = action["source"]
-        if src in indexed:
-            raise ValueError(f"來源圖層重複：{src}")
-        indexed[src] = action
-    if indexed.keys() != originals.keys():
-        missing = originals.keys() - indexed.keys()
-        raise ValueError(f"尚未審核全部來源圖層：{', '.join(sorted(missing))}")
-    mapping = {}
-    normalized = []
-    for src, item in indexed.items():
-        decision = item.get("decision")
-        target = item.get("target")
-        protected = originals[src].get("protected") or protected_reason(src) is not None
-        if protected:
-            if decision != "keep" or target not in (None, src):
-                raise ValueError(f"受保護圖層不可轉換：{src}")
-        elif decision == "map":
-            if target not in allowed:
-                raise ValueError(f"{src} 的目標不在標準圖層：{target}")
-            mapping[src] = target
-        elif decision != "keep":
-            raise ValueError(f"{src} 尚未獲得人工核准（map/keep）。")
-        normalized.append({"source": src, "decision": decision, "target": target if decision == "map" else None,
-                           "approved": True, "reason": item.get("reason", "human_review")})
-    return mapping, normalized
-
-
 def convert_dxf(source: Path, inventory: dict, standard: dict, actions: list[dict], output_dir: Path) -> dict:
     if inventory.get("filetype") != "DXF" or not inventory.get("can_convert"):
         raise ValueError("此轉換器只能寫入 DXF。DWG 需先使用已驗證的 AutoCAD 執行接入層。")
@@ -251,6 +188,9 @@ def convert_dxf(source: Path, inventory: dict, standard: dict, actions: list[dic
     std = validate_standard(standard)
     target_defs = {l["name"]: l for l in std["layers"]}
     doc = ezdxf.readfile(source)
+    source_keys = {doc.layers.key(row["name"]) for row in inventory["layers"]}
+    if len(source_keys) != len(inventory["layers"]):
+        raise ValueError("舊版盤點包含僅大小寫不同的重複來源層，請重新盤點並確認映射。")
     before = _entity_signature(doc)
     counters = Counter()
     for src, dst in mappings.items():
@@ -261,19 +201,25 @@ def convert_dxf(source: Path, inventory: dict, standard: dict, actions: list[dic
         if dst not in doc.layers:
             doc.layers.new(dst, dxfattribs={"color": target["aci"], "linetype": "CONTINUOUS", "lineweight": target["lineweight"], "plot": int(target["plot"])})
         rec = doc.layers.get(dst)
-        rec.dxf.color = target["aci"]
+        if rec.dxf.name != dst:
+            # The table lookup key is case-insensitive. Existing block references keep their spelling.
+            rec.dxf.name = dst
+        rec.color = target["aci"]
         rec.dxf.lineweight = target["lineweight"]
         rec.dxf.plot = int(target["plot"])
         if target["linetype"] in doc.linetypes:
             rec.dxf.linetype = target["linetype"]
         else:
             raise ValueError(f"目標線型 {target['linetype']} 不在檔案中。為避免錯誤替代，未進行寫入。")
+    mappings_by_key = {doc.layers.key(source): (source, target) for source, target in mappings.items()}
     for layout in doc.layouts:
         for entity in layout:
             old_layer = entity.dxf.get("layer", "0")
-            if old_layer in mappings and mappings[old_layer] != old_layer:
-                entity.dxf.layer = mappings[old_layer]
-                counters[old_layer] += 1
+            mapping = mappings_by_key.get(doc.layers.key(old_layer))
+            if mapping is not None and mapping[1] != old_layer:
+                source_layer, target_layer = mapping
+                entity.dxf.layer = target_layer
+                counters[source_layer] += 1
     if _entity_signature(doc) != before:
         raise RuntimeError("轉換過程中偵測到非圖層的幾何或屬性異動，已中止。")
     output_dir.mkdir(parents=True, exist_ok=True)

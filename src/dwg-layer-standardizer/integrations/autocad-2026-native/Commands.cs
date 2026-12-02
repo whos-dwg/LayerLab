@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -18,22 +17,6 @@ public sealed class Commands
     private const int MaxPolylinePoints = 200;
     private const int MaxAttributeValuesPerTag = 5;
     private const int MaxTextSamplesPerLayer = 20;
-
-    private static readonly Dictionary<string, string[]> CategoryWords = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["wall"] = ["wall", "partition", "牆", "墙", "隔間", "隔断"],
-        ["door"] = ["door", "門", "门"],
-        ["window"] = ["window", "wind", "窗"],
-        ["furniture"] = ["furn", "furniture", "sofa", "table", "chair", "家具"],
-        ["annotation"] = ["annotation", "annot", "text", "dim", "title", "mark", "標註", "标注", "文字"],
-        ["lighting"] = ["light", "lighting", "lamp", "燈", "灯"],
-        ["column"] = ["column", "col", "柱"],
-        ["hatch"] = ["hatch", "填充", "剖線", "剖线"],
-        ["ceiling"] = ["ceiling", "rcp", "天花"],
-        ["flooring"] = ["floor", "carpet", "地坪", "地板"],
-        ["sanitary"] = ["sanitary", "toilet", "plumbing", "衛浴", "卫浴"],
-        ["electrical"] = ["socket", "outlet", "electrical", "電氣", "电气", "插座"]
-    };
 
     [CommandMethod("LAYERLABEXPORTSTANDARD", CommandFlags.Session)]
     public void ExportStandard()
@@ -107,21 +90,14 @@ public sealed class Commands
         var document = RequireDocument();
         var sourcePath = RequireSourcePath();
         var inventoryPath = RequireOutputPath("LAYERLAB_INVENTORY_OUT");
-        var standardPath = Environment.GetEnvironmentVariable("LAYERLAB_STANDARD_PATH");
-        var suggestionsPath = string.IsNullOrWhiteSpace(standardPath)
-            ? null
-            : RequireOutputPath("LAYERLAB_SUGGESTIONS_OUT");
-
-        if (!string.IsNullOrWhiteSpace(standardPath) && !File.Exists(standardPath))
-            throw new InvalidOperationException("LAYERLAB_STANDARD_PATH does not identify an existing standard JSON.");
-
+        var objectsPath = Environment.GetEnvironmentVariable("LAYERLAB_OBJECTS_OUT");
         var sourceHash = ComputeSha256(sourcePath);
         var rows = new Dictionary<string, LayerStats>(StringComparer.OrdinalIgnoreCase);
         var warnings = new List<string>();
         var totalModel = 0;
         var totalPaper = 0;
         var totalBlock = 0;
-        var objects = new List<object>();
+        var objects = string.IsNullOrWhiteSpace(objectsPath) ? null : new List<object>();
 
         using (var transaction = document.Database.TransactionManager.StartOpenCloseTransaction())
         {
@@ -161,7 +137,7 @@ public sealed class Commands
                     }
 
                     row.AddEntity(entity, context, block.Name, transaction);
-                    objects.Add(ObjectEvidence(entity, context, block, transaction, row.ProtectedReason));
+                    objects?.Add(ObjectEvidence(entity, context, block, transaction, row.ProtectedReason));
                     switch (context)
                     {
                         case EntityContext.Model: totalModel++; break;
@@ -195,179 +171,17 @@ public sealed class Commands
             engine = new { application = "AutoCAD 2026", method = "native .NET content scanner",
                 native_write_status = "VERIFIED_SAVE_REOPEN" },
             layers = layerRows,
-            objects,
             total_entities = totalModel + totalPaper + totalBlock,
             totals = new { model = totalModel, paper = totalPaper, block = totalBlock },
             warnings,
             checked_at = DateTimeOffset.Now.ToString("O")
         };
         WriteJsonNew(inventoryPath, inventory);
-
-        if (standardPath is not null && suggestionsPath is not null)
-        {
-            var standard = ReadStandard(standardPath);
-            var suggestions = BuildSuggestions(rows.Values, standard);
-            var suggestionDocument = new
-            {
-                schema = "cad-layer-suggestions/v1",
-                state = "AWAITING_USER_APPROVAL",
-                inventory_sha256 = sourceHash,
-                standard = new { standard.Name, standard.Version, source_path = Path.GetFullPath(standardPath) },
-                scoring_policy = new { content_evidence_preferred = true, exact_name_is_not_approval = true,
-                    inferred_target_categories_are_low_confidence = true, candidate_limit_per_source = 5 },
-                suggestions
-            };
-            WriteJsonNew(suggestionsPath, suggestionDocument);
-        }
+        if (objects is not null && objectsPath is not null)
+            WriteJsonNew(objectsPath, new { schema = "cad-object-inventory/v1", source_sha256 = sourceHash, objects });
 
         document.Editor.WriteMessage(
             $"\nLAYERLAB_SCAN_OK layers={layerRows.Count} model={totalModel} paper={totalPaper} block={totalBlock} sha256={sourceHash}");
-    }
-
-    private static List<object> BuildSuggestions(IEnumerable<LayerStats> rows, StandardDocument standard)
-    {
-        var results = new List<object>();
-        foreach (var row in rows.OrderByDescending(item => item.Total > 0).ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
-        {
-            if (row.ProtectedReason is not null)
-            {
-                results.Add(new { source = row.Name, status = "protected", category = "protected", confidence = 1.0,
-                    suggested_target = (string?)null, reason = row.ProtectedReason, candidates = Array.Empty<object>() });
-                continue;
-            }
-
-            var sourceEvidence = GuessSourceCategory(row);
-            var candidates = standard.Layers.Select(target => ScoreCandidate(row, sourceEvidence, target))
-                .OrderByDescending(candidate => candidate.Score)
-                .ThenBy(candidate => candidate.Target, StringComparer.OrdinalIgnoreCase)
-                .Take(5)
-                .ToList();
-            var best = candidates.FirstOrDefault();
-            var tied = best is not null && best.Score >= 0.25 && !best.ExactOrAlias &&
-                candidates.Skip(1).Any(candidate => best.Score - candidate.Score <= 0.02);
-            var suggested = best is not null && best.Score >= 0.25 && !tied ? best.Target : null;
-            var confidence = best is null ? 0 : Math.Round(best.Score, 2);
-            var reason = row.Total == 0
-                ? "空白圖層，沒有物件內容證據；候選僅供人工檢視。"
-                : tied
-                    ? $"多個候選分數並列（最高 {Math.Round(best!.Score, 2)}）；保留為人工判讀，不自動指定單一目標。{best.Reason}"
-                    : best?.Reason ?? sourceEvidence.Reason;
-            results.Add(new
-            {
-                source = row.Name,
-                status = tied ? "ambiguous" : suggested is null ? "unknown" : "suggested",
-                category = sourceEvidence.Category,
-                confidence,
-                suggested_target = suggested,
-                reason,
-                evidence = new { sourceEvidence.Reason, counts = new { model = row.ModelCount, paper = row.PaperCount, block = row.BlockCount },
-                    types = row.Types, block_names = row.BlockNames, attribute_tags = row.AttributeTags, override_count = row.OverrideCount },
-                candidates = candidates.Select(candidate => new { target = candidate.Target, confidence = Math.Round(candidate.Score, 2),
-                    reason = candidate.Reason, target_category = candidate.TargetCategory,
-                    target_category_source = candidate.TargetCategorySource, exact_name_or_alias = candidate.ExactOrAlias }).ToList()
-            });
-        }
-        return results;
-    }
-
-    private static CandidateScore ScoreCandidate(LayerStats row, CategoryEvidence source, StandardTarget target)
-    {
-        var normalizedSource = Normalize(row.Name);
-        var normalizedTarget = Normalize(target.Name);
-        var exact = normalizedSource.Length > 0 && normalizedSource == normalizedTarget;
-        var alias = target.Aliases.Any(value => Normalize(value) == normalizedSource);
-        var similarity = Similarity(normalizedSource, normalizedTarget);
-        var score = exact || alias ? 0.95 : Math.Min(0.42, similarity * 0.42);
-        var targetEvidence = GuessTargetCategory(target);
-        var categoryMatch = source.Category != "unknown" && source.Category == targetEvidence.Category;
-
-        if (categoryMatch)
-        {
-            var contentScore = source.Confidence * 0.78;
-            if (targetEvidence.Source == "name_inference") contentScore = Math.Min(contentScore, 0.58);
-            score = Math.Max(score, contentScore);
-        }
-        else if (source.Category != "unknown" && targetEvidence.Source == "explicit") score *= 0.55;
-        if (row.Total == 0) score = exact || alias ? 0.55 : Math.Min(score, 0.18);
-
-        var reasonParts = new List<string>();
-        if (exact || alias) reasonParts.Add("標準圖層名稱或別名完全符合（仍需人工核准）");
-        else if (categoryMatch)
-            reasonParts.Add(targetEvidence.Source == "explicit" ? "來源內容類別與標準明確類別相符"
-                : "來源內容類別與由目標名稱推測的類別相符；目標端語意尚未核准");
-        else reasonParts.Add("僅有圖層名稱相似度或弱證據");
-        reasonParts.Add(source.Reason);
-        return new CandidateScore(target.Name, Math.Clamp(score, 0, 1), string.Join("；", reasonParts),
-            targetEvidence.Category, targetEvidence.Source, exact || alias);
-    }
-
-    private static CategoryEvidence GuessSourceCategory(LayerStats row)
-    {
-        var total = row.Types.Values.Sum();
-        if (total > 0)
-        {
-            var annotation = SumTypes(row.Types, "TEXT", "MTEXT", "DIMENSION", "LEADER", "MLEADER", "MULTILEADER");
-            if ((double)annotation / total >= 0.8)
-                return new CategoryEvidence("annotation", "80% 以上內容為文字或標註物件", 0.85, "content");
-            var hatch = SumTypes(row.Types, "HATCH");
-            if ((double)hatch / total >= 0.85)
-                return new CategoryEvidence("hatch", "85% 以上內容為填充線物件", 0.78, "content");
-        }
-
-        var blockReferenceCount = SumTypes(row.Types, "INSERT");
-        var blockShare = total == 0 ? 0 : (double)blockReferenceCount / total;
-        var blockEvidence = InferCategory(string.Join(" ", row.BlockNames.Keys.Concat(row.AttributeTags.Keys)));
-        if (blockEvidence is not null && blockReferenceCount > 0 && (blockShare >= 0.50 || total <= 5))
-            return new CategoryEvidence(blockEvidence,
-                $"圖塊參考占此層內容 {blockShare:P0}，圖塊名稱或屬性標籤提供用途線索，尚未驗證幾何",
-                0.70, "block_evidence");
-        var nameEvidence = InferCategory(row.Name);
-        if (nameEvidence is not null)
-            return new CategoryEvidence(nameEvidence, "僅由來源圖層名稱推測，不能視為物件辨識", 0.32, "name_inference");
-        return new CategoryEvidence("unknown", "物件與幾何證據不足以判定用途", 0, "unknown");
-    }
-
-    private static CategoryEvidence GuessTargetCategory(StandardTarget target)
-    {
-        if (!string.IsNullOrWhiteSpace(target.Category))
-            return new CategoryEvidence(target.Category.Trim().ToLowerInvariant(), "標準明確類別", 1, "explicit");
-        var inferred = InferCategory(string.Join(" ", new[] { target.Name }.Concat(target.Aliases)));
-        return inferred is null ? new CategoryEvidence("unknown", "目標未提供類別", 0, "unknown")
-            : new CategoryEvidence(inferred, "由目標名稱推測", 0.32, "name_inference");
-    }
-
-    private static string? InferCategory(string text)
-    {
-        foreach (var pair in CategoryWords)
-            if (pair.Value.Any(term => text.Contains(term, StringComparison.OrdinalIgnoreCase))) return pair.Key;
-        return null;
-    }
-
-    private static int SumTypes(Dictionary<string, int> values, params string[] names) =>
-        names.Sum(name => values.TryGetValue(name, out var count) ? count : 0);
-
-    private static StandardDocument ReadStandard(string path)
-    {
-        using var stream = File.OpenRead(path);
-        using var json = JsonDocument.Parse(stream);
-        var root = json.RootElement;
-        if (!root.TryGetProperty("layers", out var layerArray) || layerArray.ValueKind != JsonValueKind.Array)
-            throw new InvalidDataException("Standard JSON must contain a layers array.");
-        var layers = new List<StandardTarget>();
-        foreach (var item in layerArray.EnumerateArray())
-        {
-            var name = item.GetProperty("name").GetString();
-            if (string.IsNullOrWhiteSpace(name)) continue;
-            var category = item.TryGetProperty("category", out var categoryValue) ? categoryValue.GetString() ?? "" : "";
-            var aliases = item.TryGetProperty("aliases", out var aliasArray) && aliasArray.ValueKind == JsonValueKind.Array
-                ? aliasArray.EnumerateArray().Select(value => value.GetString()).Where(value => !string.IsNullOrWhiteSpace(value)).Cast<string>().ToArray()
-                : [];
-            layers.Add(new StandardTarget(name, category, aliases));
-        }
-        if (layers.Count == 0) throw new InvalidDataException("Standard JSON has no usable layers.");
-        var standardName = root.TryGetProperty("name", out var nameValue) ? nameValue.GetString() ?? "Unnamed Standard" : "Unnamed Standard";
-        var version = root.TryGetProperty("version", out var versionValue) ? versionValue.GetString() ?? "unknown" : "unknown";
-        return new StandardDocument(standardName, version, layers);
     }
 
     private static EntityContext GetContext(BlockTableRecord block, Transaction transaction)
@@ -375,27 +189,6 @@ public sealed class Commands
         if (!block.IsLayout) return EntityContext.Block;
         var layout = (Layout)transaction.GetObject(block.LayoutId, OpenMode.ForRead);
         return layout.ModelType ? EntityContext.Model : EntityContext.Paper;
-    }
-
-    private static string Normalize(string value) => Regex.Replace(value.ToLowerInvariant(), "[^a-z0-9\\u4e00-\\u9fff]", string.Empty);
-
-    private static double Similarity(string left, string right)
-    {
-        if (left == right) return 1;
-        if (left.Length == 0 || right.Length == 0) return 0;
-        var previous = Enumerable.Range(0, right.Length + 1).ToArray();
-        for (var i = 1; i <= left.Length; i++)
-        {
-            var current = new int[right.Length + 1];
-            current[0] = i;
-            for (var j = 1; j <= right.Length; j++)
-            {
-                var cost = left[i - 1] == right[j - 1] ? 0 : 1;
-                current[j] = Math.Min(Math.Min(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost);
-            }
-            previous = current;
-        }
-        return 1.0 - (double)previous[^1] / Math.Max(left.Length, right.Length);
     }
 
     private static int NormalizeAci(short colorIndex) => colorIndex is >= 1 and <= 255 ? colorIndex : 7;
@@ -602,8 +395,4 @@ public sealed class Commands
     private enum EntityContext { Model, Paper, Block }
     private sealed record StandardLayer(string name, int aci, string linetype, int lineweight, bool plot, string category, string[] aliases);
     private sealed record ExcludedLayer(string name, string reason);
-    private sealed record StandardTarget(string Name, string Category, string[] Aliases);
-    private sealed record StandardDocument(string Name, string Version, List<StandardTarget> Layers);
-    private sealed record CategoryEvidence(string Category, string Reason, double Confidence, string Source);
-    private sealed record CandidateScore(string Target, double Score, string Reason, string TargetCategory, string TargetCategorySource, bool ExactOrAlias);
 }

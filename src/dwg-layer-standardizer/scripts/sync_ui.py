@@ -1,4 +1,4 @@
-"""Deploy committed UI assets; never copy CAD engines or layer standards."""
+"""Deploy committed UI and compatible runtime files without replacing standards."""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,16 @@ import uuid
 PACKAGE = "src/dwg-layer-standardizer"
 UI_FILES = ("workbench-core.js", "preview-hover.js", "style.css", "app.js", "index.html")
 BACKEND_FILES = ("cadlayer/app.py",)
+NATIVE_DIR = "integrations/autocad-2026-native/"
+RUNTIME_FILES = (
+    "cadlayer/contracts.py", "cadlayer/engine.py", "cadlayer/native.py",
+    "cadlayer/objects.py", "cadlayer/recognition.py", "cadlayer/semantic.py", "cadlayer/workspace.py",
+    *(NATIVE_DIR + name for name in (
+        "Commands.cs", "NativeDwgCommands.cs", "LayerLab.NativeLayerExport.csproj",
+        "native-common.ps1", "run-native-scan.ps1", "run-native-convert.ps1",
+        "run-native-dws.ps1", "run-full-autocad-dws-load.ps1",
+    )),
+)
 CONFIG = ".layerlab-sync.json"
 SERVE_MARKER = "    # LayerLab managed UI/standard preflight."
 SERVE_PREFLIGHT = SERVE_MARKER + "\n    from sync_ui import prepare_workbench\n    prepare_workbench(ROOT)\n"
@@ -36,13 +46,15 @@ def sha(data):
 @lru_cache(maxsize=1)
 def git_program():
     """Use a working Git executable without changing the user's global PATH."""
-    detected = shutil.which("git")
+    override = os.environ.get("LAYERLAB_GIT")
+    detected = shutil.which("git") if not override else override
     candidates = [Path(detected)] if detected else []
     if detected:
         base = Path(detected).parent.parent
         candidates.extend(base / relative for relative in ("ucrt64/bin/git.exe", "mingw64/bin/git.exe"))
-    if os.name == "nt":
-        bundled = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/git"
+    if os.name == "nt" and not override:
+        runtime = os.environ.get("LAYERLAB_RUNTIME_ROOT")
+        bundled = (Path(runtime) if runtime else Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies") / "native/git"
         candidates.extend(bundled / relative for relative in ("ucrt64/bin/git.exe", "mingw64/bin/git.exe", "cmd/git.exe"))
     for candidate in dict.fromkeys(candidates):
         if not candidate.is_file():
@@ -69,6 +81,8 @@ def committed_payload(repo):
     revision = git(repo, "rev-parse", "HEAD").decode().strip()
     payload = {"ui/" + name: git(repo, "show", revision + ":" + PACKAGE + "/ui/" + name) for name in UI_FILES}
     payload.update({name: git(repo, "show", revision + ":" + PACKAGE + "/" + name) for name in BACKEND_FILES})
+    if git(repo, "ls-tree", revision, "--", PACKAGE + "/" + NATIVE_DIR + "native-common.ps1"):
+        payload.update({name: git(repo, "show", revision + ":" + PACKAGE + "/" + name) for name in RUNTIME_FILES})
     index = payload["ui/index.html"].decode("utf-8")
     index = re.sub(r'\?v=[^"\s]+', "?v=" + revision[:12], index)
     index = index.replace("<head>", '<head>\n<meta name="layerlab-ui-revision" content="' + revision + '">', 1)
@@ -79,7 +93,32 @@ def committed_payload(repo):
     return revision, payload
 
 
-def validate_payload(repo, payload):
+def ui_content(name, data):
+    if data is None:
+        return None
+    data = data.replace(b"\r\n", b"\n")
+    if name == "ui/index.html":
+        data = re.sub(rb'\n<meta name="layerlab-ui-revision" content="[0-9a-f]+">', b"", data)
+        return re.sub(rb'\?v=[^"\s]+', b"?v=", data)
+    return data
+
+
+def validate_payload(repo, payload, revision, target):
+    index = payload["ui/index.html"].decode("utf-8")
+    for asset in re.findall(r'(?:src|href)="\./([^"?]+)(?:\?[^" ]*)?"', index):
+        if "ui/" + asset not in payload:
+            raise ValueError("UI references an unmanaged asset; update the deployment allowlist: " + asset)
+    if "scripts/sync_ui.py" in payload:
+        ast.parse(payload["scripts/sync_ui.py"].decode("utf-8"))
+    for name, data in payload.items():
+        if name.startswith("cadlayer/") and name.endswith(".py"):
+            ast.parse(data.decode("utf-8"))
+    for name in ("ui/" + asset for asset in UI_FILES):
+        path = target / name
+        if ui_content(name, path.read_bytes() if path.is_file() else None) != ui_content(name, payload[name]):
+            break
+    else:
+        return
     node = shutil.which("node")
     if not node:
         raise ValueError("Node.js is required to validate an updated UI; installed files were not changed.")
@@ -87,17 +126,8 @@ def validate_payload(repo, payload):
         result = subprocess.run([node, "--check"], input=payload["ui/" + name], capture_output=True)
         if result.returncode:
             raise ValueError("UI syntax validation failed: " + name + "\n" + result.stderr.decode(errors="replace"))
-    index = payload["ui/index.html"].decode("utf-8")
-    for asset in re.findall(r'(?:src|href)="\./([^"?]+)(?:\?[^" ]*)?"', index):
-        if "ui/" + asset not in payload:
-            raise ValueError("UI references an unmanaged asset; update the deployment allowlist: " + asset)
-    if "scripts/sync_ui.py" in payload:
-        ast.parse(payload["scripts/sync_ui.py"].decode("utf-8"))
-    for name in BACKEND_FILES:
-        if name in payload:
-            ast.parse(payload[name].decode("utf-8"))
     # Run the committed core tests against the committed core, never dirty working files.
-    tests = git(repo, "show", "HEAD:tools/test-workbench-core.cjs")
+    tests = git(repo, "show", revision + ":tools/test-workbench-core.cjs")
     scratch = Path(repo) / "temp" / "layerlab-ui-validation"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as folder:
@@ -123,25 +153,82 @@ def atomic_write(path, data):
         temporary.unlink(missing_ok=True)
 
 
+def process_exists(pid):
+    if pid <= 0 or pid > 0x7fffffff:
+        return True  # Unknown owner. Keep the lock for inspection.
+    if os.name == "nt":
+        # Windows os.kill(pid, 0) terminates the process. Query a waitable handle instead.
+        from ctypes import WinDLL, get_last_error, wintypes
+        kernel = WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            return get_last_error() != 87  # Invalid parameter means the PID is absent.
+        try:
+            return kernel.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def acquire_guard(guard):
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @contextmanager
 def deployment_lock(target):
+    busy = "Another LayerLab UI synchronization is running or its lock owner is unknown."
     lock = Path(target) / ".layerlab-sync.lock"
-    try:
-        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-    except FileExistsError as exc:
-        raise ValueError("Another LayerLab UI synchronization is running; retry after it finishes.") from exc
-    try:
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
-        yield
-    finally:
-        lock.unlink(missing_ok=True)
+    # Closing the guard releases its OS lock, even after a terminated process.
+    # Keep its pathname stable so concurrent callers always lock the same file.
+    with (Path(target) / ".layerlab-sync.guard").open("a+b") as guard:
+        guard.seek(0)
+        try:
+            acquire_guard(guard)
+        except OSError as exc:
+            raise ValueError(busy) from exc
+        if lock.exists():
+            try:
+                pid = int(lock.read_bytes())
+            except (OSError, ValueError) as exc:
+                raise ValueError(busy) from exc
+            if process_exists(pid):
+                raise ValueError(busy)
+            lock.unlink()
+        try:
+            owner = lock.open("xb")
+        except FileExistsError as exc:
+            raise ValueError(busy) from exc
+        try:
+            with owner:
+                owner.write(str(os.getpid()).encode("ascii"))
+            yield
+        finally:
+            lock.unlink(missing_ok=True)
 
 
-def deploy(target, payload, revision, validator):
+def deploy(target, payload, revision, validator, repo=None):
     """Validate first, back up changed files, publish index last, restore on failure."""
     target = Path(target).resolve()
     allowed = {"ui/" + name for name in UI_FILES} | set(BACKEND_FILES) | {"scripts/sync_ui.py", "scripts/run.py", "start-layerlab.bat"}
+    runtime = set(RUNTIME_FILES)
+    if repo is not None and runtime <= payload.keys():
+        allowed |= runtime
     if not set(payload) <= allowed:
         raise ValueError("Refusing to deploy files outside the UI/launcher allowlist.")
     if not (target / "SKILL.md").is_file():
@@ -156,6 +243,14 @@ def deploy(target, payload, revision, validator):
         changed = {name: data for name, data in payload.items() if previous[name] != data}
         if not changed:
             return {"revision": revision, "changed": [], "backup": None}
+        for relative in sorted(runtime & changed.keys()):
+            if previous[relative] is None:
+                continue
+            tracked = PACKAGE + "/" + relative
+            installed_blob = git(repo, "hash-object", "--path=" + tracked, str(target / relative)).strip()
+            history = git(repo, "rev-list", "--objects", revision, "--", tracked).splitlines()
+            if not any(line.startswith(installed_blob + b" ") for line in history):
+                raise ValueError("Installed runtime has local changes. Existing files were preserved: " + relative)
         validator()
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
         backup = target / ".layerlab-ui-backups" / stamp
@@ -170,7 +265,7 @@ def deploy(target, payload, revision, validator):
         (backup / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         published = []
         try:
-            for relative in sorted(changed, key=lambda name: name == "ui/index.html"):
+            for relative in sorted(changed, key=lambda name: (name not in runtime, name == "ui/index.html", name)):
                 atomic_write(target / relative, changed[relative])
                 published.append(relative)
             for relative, data in payload.items():
@@ -199,7 +294,7 @@ def check_standard(path):
 def sync(repo, target):
     repo, target = Path(repo).resolve(), Path(target).resolve()
     revision, payload = committed_payload(repo)
-    return deploy(target, payload, revision, lambda: validate_payload(repo, payload))
+    return deploy(target, payload, revision, lambda: validate_payload(repo, payload, revision, target), repo)
 
 
 def patch_launchers(target):
@@ -237,7 +332,8 @@ def install(repo, target, standard):
     # Bootstrap the reviewed automation itself before its first commit.
     payload["scripts/sync_ui.py"] = Path(__file__).read_bytes()
     payload.update(patch_launchers(target))
-    result = deploy(target, payload, revision, lambda: (ast.parse(payload["scripts/run.py"].decode()), validate_payload(repo, payload)))
+    ast.parse(payload["scripts/run.py"].decode())
+    result = deploy(target, payload, revision, lambda: validate_payload(repo, payload, revision, target), repo)
     config = {"schema": "layerlab-installed-sync/v1", "source_repo": str(repo), "standard_path": str(standard)}
     atomic_write(target / CONFIG, json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8"))
     git(repo, "config", "--local", "core.hooksPath", "tools/git-hooks")
@@ -249,10 +345,14 @@ def prepare_workbench(package):
     package = Path(package).resolve()
     config_path = package / CONFIG
     if not config_path.is_file():
-        candidate = Path.home() / ".codex/skills/dwg-layer-standardizer" / CONFIG
-        if not candidate.is_file():
-            return
-        config_path = candidate
+        override = os.environ.get("LAYERLAB_SYNC_CONFIG")
+        if override:
+            config_path = Path(override).resolve(strict=True)
+        else:
+            codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            config_path = codex / "skills/dwg-layer-standardizer" / CONFIG
+            if not config_path.is_file():
+                return
     config = read_json(config_path)
     repo = Path(config["source_repo"])
     target = Path(config.get("sync_target", str(config_path.parent)))

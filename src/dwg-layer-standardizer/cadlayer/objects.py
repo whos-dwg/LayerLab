@@ -13,7 +13,7 @@ import json
 import re
 import uuid
 
-from .contracts import validate_standard, verify_actions
+from .contracts import convention_key, validate_recognition, validate_standard, verify_actions
 from .native import scan_dwg, convert_dwg
 
 
@@ -21,7 +21,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest().upper()
 
 
-def classify(obj, allowed):
+def classify(obj, allowed, recognition=None):
     """Return target, evidence grade, explanation; unsupported evidence stays put."""
     n, kind = obj['source'], obj['type'].upper()
     if obj.get('protected_reason') or n.upper() in ('0', 'DEFPOINTS') or '|' in n:
@@ -32,7 +32,10 @@ def classify(obj, allowed):
         return None, 'uncertain', '拆除狀態無核准專用目標，保留來源。'
     if kind in ('VIEWPORT', 'ATTDEF', 'WIPEOUT', 'REGION', 'PROXYENTITY'):
         return None, 'uncertain', '輔助或不支援物件，保留。'
-    existing, ceiling = n.startswith('0_'), '天花' in n
+    rules = recognition or {}
+    existing_prefix = rules.get('object_existing_prefix', '0_')
+    existing = bool(existing_prefix) and n.startswith(existing_prefix)
+    ceiling = any(term in n for term in rules.get('object_ceiling_terms', ('天花',)))
     target, why = None, ''
     # Intrinsic CAD types are independent object evidence. Layer text supplies scope only.
     if kind == 'DIMENSION':
@@ -91,6 +94,11 @@ def classify(obj, allowed):
             if w > 0 and h > 0 and max(w,h)/min(w,h) >= 8 and area/(w*h) >= .98 and not g.get('has_bulges'):
                 target = 'A-wall' if existing else 'LA-wall'
                 why = '封閉四角直線輪廓，包圍盒長寬比至少 8 且面積吻合；來源亦標示牆。柱／短牆不猜測。'
+    if target:
+        configured_target = rules.get('object_targets', {}).get(convention_key(target))
+        if configured_target:
+            why = why.replace(target, configured_target)
+            target = configured_target
     if target not in allowed:
         return None, 'uncertain', '缺少足以唯一判定的物件證據，或標準無適用目標。'
     return target, 'corroborated', why
@@ -98,9 +106,11 @@ def classify(obj, allowed):
 
 def decisions(inventory, standard):
     allowed = {x['name'] for x in standard['layers']}
+    recognition = (validate_recognition(standard['recognition'], standard['layers'])
+                   if 'recognition' in standard else None)
     result = []
     for obj in inventory.get('objects', []):
-        target, grade, reason = classify(obj, allowed)
+        target, grade, reason = classify(obj, allowed, recognition)
         result.append({**obj, 'target': target, 'decision': 'map' if target else 'keep',
                        'evidence_grade': grade, 'reason': reason})
     return result
@@ -135,7 +145,7 @@ def report(out, inventory, standard, rows, conversion=None, error=None):
     table = ''.join(f'<tr><td>{e(a)}</td><td>{e(b)}</td><td>{c}</td></tr>' for (a,b),c in sorted(summary.items()))
     payload = json.dumps(rows, ensure_ascii=False).replace('<', '\\u003c').replace('\u2028','\\u2028').replace('\u2029','\\u2029')
     status = '已轉換並通過獨立重開驗證' if conversion else ('轉換失敗，未交付未驗證 DWG' if error else '辨識完成，尚未轉換')
-    page = '''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>逐物件辨識與轉層結果</title><style>body{font:15px system-ui;margin:32px;background:#f3f5f7;color:#172a3d}h1{font-size:30px}p{line-height:1.8;max-width:1100px}.cards{display:flex;flex-wrap:wrap;gap:16px}.card{padding:20px;background:white;border-top:3px solid #286292;min-width:160px}.card b{display:block;font-size:28px}table{width:100%;border-collapse:collapse;background:white;margin-top:16px}td,th{padding:12px;border-bottom:1px solid #dde3ea;text-align:left;vertical-align:top}th{background:#173e63;color:white}input,select,button{padding:10px;margin:8px 5px 8px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:500px;font-size:12px}small{color:#5a6a7c}code{overflow-wrap:anywhere}#preview{height:340px;background:#142132;margin-top:16px}svg{width:100%;height:100%}button,summary{cursor:pointer}a{color:#236398}</style><h1>1.2F｜逐物件辨識與轉層結果</h1>'''
+    page = '''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>逐物件辨識與轉層結果</title><style>body{font:15px system-ui;margin:32px;background:#f3f5f7;color:#172a3d}h1{font-size:30px}p{line-height:1.8;max-width:1100px}.cards{display:flex;flex-wrap:wrap;gap:16px}.card{padding:20px;background:white;border-top:3px solid #286292;min-width:160px}.card b{display:block;font-size:28px}table{width:100%;border-collapse:collapse;background:white;margin-top:16px}td,th{padding:12px;border-bottom:1px solid #dde3ea;text-align:left;vertical-align:top}th{background:#173e63;color:white}input,select,button{padding:10px;margin:8px 5px 8px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:500px;font-size:12px}small{color:#5a6a7c}code{overflow-wrap:anywhere}#preview{height:340px;background:#142132;margin-top:16px}svg{width:100%;height:100%}button,summary{cursor:pointer}a{color:#236398}</style><h1>逐物件辨識與轉層結果</h1>'''
     page += f'<p><b>{e(status)}</b><br>{e(standard["name"])} v{e(standard["version"])} · {len(standard["layers"])} 層限定</p>'
     page += f'<div class="cards"><div class="card"><b>{len(rows):,}</b>盤點物件（含定義）</div><div class="card"><b>{len(layouts):,}</b>模型／圖紙物件</div><div class="card"><b>{len(changed):,}</b>實際轉層物件</div><div class="card"><b>{len(rows)-len(changed):,}</b>保留原層物件</div></div>'
     page += '<p>這一版採本機規則辨識：原生物件類型、具名圖塊語意、封閉輪廓幾何，搭配來源圖層確認用途。不是 AI 模型辨識，也未完成整張平面的牆門窗拓樸重建。短牆／柱無法唯一區分時保留。每個決策綁定 Handle；不確定、保護層、共用圖塊定義內部與尺寸產生快取均保留。圖塊只移動 INSERT 實例；內部具獨立圖層的幾何不會因此全部改層。</p>'
@@ -166,17 +176,16 @@ document.getElementById('q').oninput=()=>{page=0;render()};document.getElementBy
 
 def run(source, standard_path, out, convert=False):
     if source.suffix.lower() != '.dwg': raise ValueError('Object recognition currently requires native DWG.')
-    standard = json.loads(standard_path.read_text(encoding='utf-8-sig'))
-    validate_standard(standard)
+    source_standard = json.loads(standard_path.read_text(encoding='utf-8-sig'))
+    standard = validate_standard(source_standard)
     out.mkdir(parents=True, exist_ok=False)
     before = digest(source)
-    inventory = scan_dwg(source, str(uuid.uuid4()), standard, out)
+    inventory = scan_dwg(source, str(uuid.uuid4()), standard, out, include_objects=True)
     if before != digest(source) or before != inventory['sha256'].upper(): raise ValueError('Source hash drift.')
-    if not inventory.get('objects'): raise ValueError('Rebuild native scanner: individual objects missing.')
     rows = decisions(inventory, standard)
     validate_object_actions(inventory, standard, rows)
     (out/'inventory.json').write_text(json.dumps(inventory,ensure_ascii=False,indent=2),encoding='utf-8')
-    (out/'standard.json').write_text(json.dumps(standard,ensure_ascii=False,indent=2),encoding='utf-8')
+    (out/'standard.json').write_text(json.dumps(source_standard,ensure_ascii=False,indent=2),encoding='utf-8')
     receipt = {'schema':'cad-object-decisions/v1','engine':'local-evidence-rules/v1',
                'source_sha256':before,'standard_sha256':digest(standard_path),
                'authorization':'explicit user instruction: conservative test conversion' if convert else 'review only',

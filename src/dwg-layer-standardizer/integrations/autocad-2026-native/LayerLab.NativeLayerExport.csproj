@@ -7,6 +7,9 @@
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <DebugType>portable</DebugType>
     <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
+    <AutoCadRoot Condition="'$(LAYERLAB_AUTOCAD_ROOT)' != ''">$([System.IO.Path]::GetFullPath('$(LAYERLAB_AUTOCAD_ROOT)'))</AutoCadRoot>
+    <AutoCadRoot Condition="'$(AutoCadRoot)' == '' and '$(ProgramW6432)' != ''">$(ProgramW6432)\Autodesk\AutoCAD 2026</AutoCadRoot>
+    <AutoCadRoot Condition="'$(AutoCadRoot)' == ''">$(ProgramFiles)\Autodesk\AutoCAD 2026</AutoCadRoot>
   </PropertyGroup>
 
   <!-- AutoCAD references Windows Desktop assemblies; resolve them from the matching targeting pack. -->
@@ -16,16 +19,20 @@
 
   <ItemGroup>
     <Reference Include="AcMgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2026\AcMgd.dll</HintPath>
+      <HintPath>$(AutoCadRoot)\AcMgd.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="AcDbMgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2026\AcDbMgd.dll</HintPath>
+      <HintPath>$(AutoCadRoot)\AcDbMgd.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="AcCoreMgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2026\AcCoreMgd.dll</HintPath>
+      <HintPath>$(AutoCadRoot)\AcCoreMgd.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
+  <Target Name="RecordAutoCadRoot" AfterTargets="Build">
+    <WriteLinesToFile File="$(TargetDir).autocad-root" Lines="$([System.IO.Path]::TrimEndingDirectorySeparator('$(AutoCadRoot)'))"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
 </Project>

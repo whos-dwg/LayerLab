@@ -2,11 +2,12 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Source,
 
-    [Parameter(Mandatory = $true)]
     [string]$Standard,
 
     [Parameter(Mandatory = $true)]
-    [string]$OutFolder
+    [string]$OutFolder,
+
+    [switch]$IncludeObjects
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,80 +22,108 @@ function Get-Sha256([string]$Path) {
     finally { $stream.Dispose() }
 }
 
-$sourcePath = (Resolve-Path -LiteralPath $Source).Path
-$standardPath = (Resolve-Path -LiteralPath $Standard).Path
-$projectRoot = $PSScriptRoot
-$pluginPath = Join-Path $projectRoot 'bin\Release\net10.0-windows\LayerLab.NativeLayerExport.dll'
-$projectPath = Join-Path $projectRoot 'LayerLab.NativeLayerExport.csproj'
-$coreConsole = 'C:\Program Files\Autodesk\AutoCAD 2026\accoreconsole.exe'
+function Get-LayerLabPython([string]$Package) {
+    if (-not [string]::IsNullOrWhiteSpace($env:LAYERLAB_PYTHON)) {
+        $configured = $env:LAYERLAB_PYTHON.Trim()
+        if (-not (Test-Path -LiteralPath $configured -PathType Leaf)) {
+            throw "LAYERLAB_PYTHON does not identify an executable file: $configured"
+        }
+        return (Resolve-Path -LiteralPath $configured).Path
+    }
 
-if (-not (Test-Path -LiteralPath $coreConsole)) {
-    throw "AutoCAD 2026 Core Console not found: $coreConsole"
+    $python = Join-Path $Package '.venv\Scripts\python.exe'
+    if (Test-Path -LiteralPath $python -PathType Leaf) { return $python }
+    $parent = Split-Path -Parent $Package
+    if ((Split-Path -Leaf $parent) -eq 'src') {
+        $python = Join-Path (Split-Path -Parent $parent) '.venv\Scripts\python.exe'
+        if (Test-Path -LiteralPath $python -PathType Leaf) { return $python }
+    }
+    return (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 }
 
-if (-not (Test-Path -LiteralPath $pluginPath)) {
-    dotnet build $projectPath -c Release --nologo
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pluginPath)) {
-        throw 'Native scanner build failed.'
+. (Join-Path $PSScriptRoot 'native-common.ps1')
+
+$nativeMutex = Enter-LayerLabNative
+try {
+    $sourcePath = (Resolve-Path -LiteralPath $Source).Path
+    $standardPath = if ($Standard) { (Resolve-Path -LiteralPath $Standard).Path }
+    $projectRoot = $PSScriptRoot
+    $pluginPath = Join-Path $projectRoot 'bin\Release\net10.0-windows\LayerLab.NativeLayerExport.dll'
+    $coreConsole = Join-Path (Get-LayerLabAutoCadRoot) 'accoreconsole.exe'
+
+    if (-not (Test-Path -LiteralPath $coreConsole)) {
+        throw "AutoCAD 2026 Core Console not found: $coreConsole"
+    }
+
+    Initialize-LayerLabPlugin $projectRoot $pluginPath
+
+    $outPath = [System.IO.Path]::GetFullPath($OutFolder)
+    if (Test-Path -LiteralPath $outPath) {
+        throw "Output folder already exists: $outPath"
+    }
+    [System.IO.Directory]::CreateDirectory($outPath) | Out-Null
+
+    $inventoryPath = Join-Path $outPath (([System.IO.Path]::GetFileNameWithoutExtension($sourcePath)) + '.native.inventory.json')
+    $scriptPath = Join-Path $outPath 'scan.generated.scr'
+    Write-LayerLabNativeScript $scriptPath 'LAYERLABSCANNATIVE'
+
+    $before = Get-Sha256 $sourcePath
+    $env:LAYERLAB_SOURCE_PATH = $sourcePath
+    $env:LAYERLAB_INVENTORY_OUT = $inventoryPath
+
+    $objectsPath = Join-Path $outPath 'objects.json'
+    if ($IncludeObjects) {
+        $env:LAYERLAB_OBJECTS_OUT = $objectsPath
+    }
+    else {
+        Remove-Item Env:LAYERLAB_OBJECTS_OUT -ErrorAction SilentlyContinue
+    }
+
+    try {
+        $null = Invoke-CoreConsole -Drawing $sourcePath -Script $scriptPath -TimeoutSeconds 180 `
+            -LogPrefix (Join-Path $outPath 'core')
+    }
+    finally {
+        Remove-Item Env:LAYERLAB_SOURCE_PATH,Env:LAYERLAB_INVENTORY_OUT,Env:LAYERLAB_OBJECTS_OUT -ErrorAction SilentlyContinue
+    }
+    $after = Get-Sha256 $sourcePath
+
+    if ($before -ne $after) {
+        throw 'Source SHA-256 changed during read-only scan.'
+    }
+    if (-not (Test-Path -LiteralPath $inventoryPath)) {
+        throw 'Native scan did not produce the inventory.'
+    }
+
+    if ($IncludeObjects -and -not (Test-Path -LiteralPath $objectsPath)) {
+        throw 'Native scan did not produce requested object evidence.'
+    }
+
+    $result = [ordered]@{
+        Status = 'PASS'
+        SourceUnchanged = $true
+        SourceSha256 = $after
+        Inventory = $inventoryPath
+        AuditScript = $scriptPath
     }
 }
-
-$outPath = [System.IO.Path]::GetFullPath($OutFolder)
-if (Test-Path -LiteralPath $outPath) {
-    throw "Output folder already exists: $outPath"
-}
-[System.IO.Directory]::CreateDirectory($outPath) | Out-Null
-
-$inventoryPath = Join-Path $outPath (([System.IO.Path]::GetFileNameWithoutExtension($sourcePath)) + '.native.inventory.json')
-$suggestionsPath = Join-Path $outPath (([System.IO.Path]::GetFileNameWithoutExtension($sourcePath)) + '.native.suggestions.json')
-$scriptPath = Join-Path $outPath 'scan.generated.scr'
-$pluginForScript = $pluginPath.Replace('\', '/')
-$pluginDirectoryForScript = (Split-Path -Parent $pluginPath).Replace('\','/')
-$trustBeforeForScript = (Join-Path $outPath 'trustedpaths.before.txt').Replace('\','/')
-$trustedLoad = '(progn (setq recovery-old-trust (getvar "TRUSTEDPATHS")) (setq recovery-f (open "' + $trustBeforeForScript + '" "w")) (write-line recovery-old-trust recovery-f) (close recovery-f) (setvar "TRUSTEDPATHS" (if (= recovery-old-trust "") "' + $pluginDirectoryForScript + '" (strcat recovery-old-trust ";' + $pluginDirectoryForScript + '"))) (setq recovery-result (vl-catch-all-apply (function (lambda () (command "_.NETLOAD" "' + $pluginForScript + '"))) nil)) (setvar "TRUSTEDPATHS" recovery-old-trust) (princ (strcat "\nRECOVERY_TRUST_RESTORED=" (if (equal recovery-old-trust (getvar "TRUSTEDPATHS")) "YES" "NO") "\n")) (if (vl-catch-all-error-p recovery-result) (princ (vl-catch-all-error-message recovery-result))) (princ))'
-$scriptLines = @(
-    $trustedLoad,
-    'LAYERLABSCANNATIVE',
-    '_.QUIT'
-)
-[System.IO.File]::WriteAllLines($scriptPath, $scriptLines, [System.Text.UTF8Encoding]::new($false))
-
-$before = Get-Sha256 $sourcePath
-$env:LAYERLAB_SOURCE_PATH = $sourcePath
-$env:LAYERLAB_INVENTORY_OUT = $inventoryPath
-$env:LAYERLAB_STANDARD_PATH = $standardPath
-$env:LAYERLAB_SUGGESTIONS_OUT = $suggestionsPath
-
-$arguments = @('/i', ('"' + $sourcePath + '"'), '/s', ('"' + $scriptPath + '"'), '/l', 'cht')
-$stdout = Join-Path $outPath 'core.stdout.log'
-$stderr = Join-Path $outPath 'core.stderr.log'
-$process = Start-Process -FilePath $coreConsole -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-$retainedHandle = $process.Handle
-[ordered]@{pid=$process.Id;started_utc=[DateTime]::UtcNow.ToString('o');executable=$coreConsole;arguments=$arguments;timeout_seconds=180} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $outPath 'process.json') -Encoding utf8
-if (-not $process.WaitForExit(180000)) {
-    $process.Refresh()
-    if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
-    throw 'Owned native scan process exceeded 180 seconds. See core.stdout.log and core.stderr.log.'
-}
-$process.Refresh()
-$exitCode = $process.ExitCode
-$after = Get-Sha256 $sourcePath
-
-if ($exitCode -ne 0) {
-    throw "AutoCAD native scan failed with exit code $exitCode."
-}
-if ($before -ne $after) {
-    throw 'Source SHA-256 changed during read-only scan.'
-}
-if (-not (Test-Path -LiteralPath $inventoryPath) -or -not (Test-Path -LiteralPath $suggestionsPath)) {
-    throw 'Native scan did not produce both required JSON outputs.'
+finally {
+    Exit-LayerLabNative $nativeMutex
 }
 
-[PSCustomObject]@{
-    Status = 'PASS'
-    SourceUnchanged = $true
-    SourceSha256 = $after
-    Inventory = $inventoryPath
-    Suggestions = $suggestionsPath
-    AuditScript = $scriptPath
+if ($standardPath) {
+    $package = Split-Path -Parent (Split-Path -Parent $projectRoot)
+    $python = Get-LayerLabPython $package
+    $suggestionsPath = Join-Path $outPath (([System.IO.Path]::GetFileNameWithoutExtension($sourcePath)) + '.native.suggestions.json')
+    Push-Location -LiteralPath $package
+    try {
+        & $python -B -m cadlayer.recognition $inventoryPath $standardPath $suggestionsPath
+        if ($LASTEXITCODE -ne 0) { throw 'LayerLab rule suggestions failed.' }
+    }
+    finally {
+        Pop-Location
+    }
+    $result['Suggestions'] = $suggestionsPath
 }
+
+[PSCustomObject]$result

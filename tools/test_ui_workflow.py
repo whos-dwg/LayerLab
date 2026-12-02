@@ -28,17 +28,16 @@ class QuickWorkflowTests(unittest.TestCase):
         self.assertIn("window.showSaveFilePicker", app)
         self.assertIn("儲存標準化 DWG（主要成果）", app)
         self.assertIn('id="dws-btn"', index)
-        self.assertIn("匯出 DWS（需先完成 DWG）", index)
+        self.assertIn("產生 DWS（需先完成 DWG）", index)
+        self.assertIn("另存已驗證 DWS", app)
         self.assertIn("$('#dws-btn').addEventListener('click',saveDws)", app)
         self.assertIn("DWG 已完成、DWS 未產生。", app)
         self.assertIn("createWritable()", app)
 
-    def test_completed_backend_result_recovers_a_lost_success_response(self):
+    def test_verified_result_can_open_from_a_job_link(self):
         app = (UI / "app.js").read_text(encoding="utf-8")
         api = (ROOT / "src/dwg-layer-standardizer/cadlayer/app.py").read_text(encoding="utf-8")
-        self.assertIn("'/api/jobs/'+job+'/result'", app)
         self.assertIn('@app.get("/api/jobs/{job_id}/result")', api)
-        self.assertIn("result = completed_result(folder)", api)
         self.assertIn("new URLSearchParams(location.search).get('result_job')", app)
         self.assertIn("showVerifiedResult(result", app)
 

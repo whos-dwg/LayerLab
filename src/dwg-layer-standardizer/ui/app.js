@@ -4,9 +4,11 @@
   const $ = selector => document.querySelector(selector);
   const C = window.LayerLabCore;
   const PAGE_SIZE = 30, MEMBER_PAGE_SIZE = 6, BACKGROUND_BUDGET = 1200;
-  const REVIEW_PREFIX='layerlab.review.v1.';
+  const REVIEW_PREFIX='layerlab.review.v1.', REVIEW_LIMIT=20;
   const fingerprintCache=new WeakMap();
+  const removedDraftSources=new Set();
   let reviewTimer=null,reviewDirty=false,reviewPaused=false,lastReview='',reviewIdentity=null,pendingReview=null;
+  let restoreStandardReview=null;
   const SVGNS = 'http://www.w3.org/2000/svg';
   const colorACI = {1:'#e75657',2:'#f0ce5a',3:'#57c88b',4:'#6abace',5:'#668ee5',6:'#a97ade',7:'#c8d6e2',8:'#718391',9:'#a5b1ba'};
   const state = {
@@ -14,7 +16,7 @@
     focused:null, filter:'all', query:'', page:0, suggestionEngine:'rules',
     semantic:{available:false,model:null}, initialized:false, busy:false, stage:'',
     revision:0, operation:0, undo:null, retry:null, searchIndex:new Map(),
-    rowByName:new Map(), geometries:new Map(), background:[], visible:[], rowNodes:new Map(),
+    rowByName:new Map(), rowIndexes:new Map(), geometries:new Map(), background:[], visible:[], rowNodes:new Map(),
     view:null, baseView:null, drag:null, drafts:new Map(), activeTarget:'', expandedTarget:'', targetQuery:'', category:'', assignedOnly:false, memberPage:0,
     quickAfterImport:false, verifiedDwgResult:null, dwsStatusNode:null
   };
@@ -38,15 +40,52 @@
     const [inventoryHash,standardHash]=await Promise.all([cachedFingerprint(inventory),cachedFingerprint(standard)]);
     return {jobId:inventory.job_id,inventory:inventoryHash,standard:standardHash};
   }
+  function savedReviews(onlyWhenOverLimit=false) {
+    const keys=[];
+    for(let i=0;i<localStorage.length;i++) {
+      const key=localStorage.key(i);if(key?.startsWith(REVIEW_PREFIX))keys.push(key);
+    }
+    if(onlyWhenOverLimit&&keys.length<=REVIEW_LIMIT)return [];
+    const records=[];
+    for(const key of keys) {
+      try {
+        const value=JSON.parse(localStorage.getItem(key));
+        if(value?.schema==='layerlab-review/v1'&&/^[0-9a-f-]{36}$/i.test(value.identity?.jobId)&&
+          key===REVIEW_PREFIX+value.identity.jobId&&Number.isFinite(Date.parse(value.savedAt)))records.push(value);
+      } catch {}
+    }
+    return records.sort((a,b)=>Date.parse(b.savedAt)-Date.parse(a.savedAt));
+  }
+  const draftSourceRemoved=record=>record?.sourceRemoved===true||removedDraftSources.has(record?.identity?.jobId);
+  function markRemovedDraftSources(jobIds) {
+    for(const jobId of jobIds) {
+      const key=REVIEW_PREFIX+jobId;
+      try {
+        const record=JSON.parse(localStorage.getItem(key));
+        if(record?.schema!=='layerlab-review/v1'||record.identity?.jobId!==jobId)continue;
+        removedDraftSources.add(jobId);
+        localStorage.setItem(key,JSON.stringify({...record,sourceRemoved:true}));
+      } catch {}
+    }
+    offerSavedReviews();
+  }
   function flushReview() {
     if(!state.inventory||reviewPaused||reviewIdentity?.inventory!==state.inventory||reviewIdentity?.standard!==state.standard)return false;
     try {
       const snapshot=C.reviewSnapshot(state,reviewIdentity.value),serialized=JSON.stringify(snapshot);
       if(serialized===lastReview){reviewDirty=false;return true;}
       const record={...snapshot,savedAt:new Date().toISOString()};
+      if(draftSourceRemoved(record))record.sourceRemoved=true;
       localStorage.setItem(REVIEW_PREFIX+record.identity.jobId,JSON.stringify(record));
       lastReview=serialized;reviewDirty=false;
-      reviewStatus('草稿已保存於此瀏覽器 · '+new Date(record.savedAt).toLocaleTimeString('zh-TW',{hour:'2-digit',minute:'2-digit',second:'2-digit'}));
+      const time=new Date(record.savedAt).toLocaleTimeString('zh-TW',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+      try {
+        const older=savedReviews(true).filter(item=>item.identity.jobId!==record.identity.jobId).slice(REVIEW_LIMIT-1);
+        for(const item of older)localStorage.removeItem(REVIEW_PREFIX+item.identity.jobId);
+        reviewStatus('草稿已保存於此瀏覽器 · '+time+(older.length?' · 保留最近 '+REVIEW_LIMIT+' 份':''));
+      } catch {
+        reviewStatus('草稿已保存於此瀏覽器，舊草稿仍保留。');
+      }
       return true;
     } catch {
       reviewDirty=true;reviewStatus('草稿未保存：瀏覽器儲存空間不可用。請按「匯出映射」保存。',true);return false;
@@ -68,42 +107,49 @@
   function offerSavedReviews() {
     if(state.inventory)return;
     try {
-      const records=[];
-      for(let i=0;i<localStorage.length;i++) {
-        const key=localStorage.key(i);if(!key?.startsWith(REVIEW_PREFIX))continue;
-        try {
-          const value=JSON.parse(localStorage.getItem(key));
-          if(value?.schema==='layerlab-review/v1'&&/^[0-9a-f-]{36}$/i.test(value.identity?.jobId)&&
-            key===REVIEW_PREFIX+value.identity.jobId&&Number.isFinite(Date.parse(value.savedAt)))records.push(value);
-        } catch{}
-      }
-      records.sort((a,b)=>Date.parse(b.savedAt)-Date.parse(a.savedAt));
+      const records=savedReviews();
       const select=$('#review-drafts'),chosen=select.value;
-      select.replaceChildren(...records.map(r=>new Option(r.filename+' · '+new Date(r.savedAt).toLocaleString('zh-TW'),r.identity.jobId)));
+      select.replaceChildren(...records.map(r=>new Option(r.filename+' · '+new Date(r.savedAt).toLocaleString('zh-TW')+
+        (draftSourceRemoved(r)?' · 來源暫存已清理':''),r.identity.jobId)));
       if(records.some(r=>r.identity.jobId===chosen))select.value=chosen;
       pendingReview=records.find(r=>r.identity.jobId===select.value)||null;
       select.hidden=records.length<2;
       for(const id of ['restore-review','discard-review','review-resume-note'])$('#'+id).hidden=!pendingReview;
+      $('#restore-with-standard').hidden=true;
+      const removed=draftSourceRemoved(pendingReview);
+      $('#backup-review').hidden=!removed;
+      $('#restore-review').disabled=state.busy||!state.initialized||removed;
       if(pendingReview) {
-        reviewStatus('找到已保存的審核草稿');
+        reviewStatus(removed?'來源暫存已清理，可備份保存的審核草稿。':'找到已保存的審核草稿');
         setText('#review-resume-note',pendingReview.filename+' · 標準 '+(pendingReview.standardLabel||'default')+' · '+pendingReview.standardVersion);
       } else reviewStatus('尚未開始審核 · 載入圖面後自動保存進度');
     } catch {reviewStatus('瀏覽器無法保存草稿；審核後請使用「匯出映射」。',true);}
   }
-  async function restoreSavedReview() {
-    if(state.busy||!pendingReview)return;
-    const record=pendingReview;
+  async function restoreSavedReview(record=pendingReview,file=null) {
+    if(state.busy||!record||draftSourceRemoved(record))return;
     await runOperation('正在核對來源與標準並恢復草稿',async valid=>{
-      const inventory=await request('/api/jobs/'+record.identity.jobId+'/files/inventory.json').catch(()=>{
+      const jobUrl='/api/jobs/'+record.identity.jobId;
+      const inventory=await request(jobUrl+'/inventory').catch(()=>{
         throw new Error('找不到草稿的原始盤點工作。請在原本的工作台服務開啟，或重新匯入來源圖面；保存草稿仍保留。');
       });
-      const identity=await bindingFor(inventory,state.standard);
-      const restored=C.restoreReview(record,inventory,state.standard,identity);
+      const standard=file?JSON.parse(await file.text()):state.standard;
+      if(!Array.isArray(standard?.layers))throw new Error('請選擇有效的圖層標準 JSON。');
+      const identity=await bindingFor(inventory,standard);
+      if(record.identity.standard!==identity.standard) {
+        if(valid())$('#restore-with-standard').hidden=false;
+        throw new Error('標準與草稿不符。請選擇保存草稿時使用的原標準 JSON。');
+      }
+      let originalIdentity=identity;
+      if(record.identity.inventory!==identity.inventory) {
+        const original=await request(jobUrl+'/files/inventory.json').catch(()=>null);
+        if(original?.objects)originalIdentity=await bindingFor(original,standard);
+      }
+      const restored=C.restoreReview(record,inventory,standard,originalIdentity);
       if(!valid())return;
-      reset({inventory,standard:state.standard,suggestions:[...restored.suggestions.values()]});
+      reset({inventory,standard,suggestions:[...restored.suggestions.values()]});
       Object.assign(state,restored);state.activeTarget='';reviewIdentity={inventory,standard:state.standard,value:identity};
       invalidateResult();updateProfile();render();saveReview();toast('已恢復審核進度；暫定目標仍待確認，未執行轉換。');
-    },restoreSavedReview);
+    },()=>restoreSavedReview(record,file));
   }
   const proposals = () => new Map([...state.suggestions,...[...state.drafts].map(([name,target])=>[name,{target}])]);
   const counts = () => C.summary(rows(),state.actions,proposals());
@@ -113,81 +159,104 @@
   const canConvert = () => !!state.inventory?.can_convert && counts().pending===0;
   const applicable = () => rows().filter(row=>!C.approved(row,state.actions)&&!state.drafts.has(row.name)&&!!state.suggestions.get(row.name)?.target);
   const currentRow = () => state.rowByName.get(state.focused);
-  function fileLink(url,name) {
-    const a=document.createElement('a');a.href=url;a.textContent=name;a.download=name;return a;
+  function fileLink(url,name,className='') {
+    const a=document.createElement('a');a.href=url;a.textContent=name;a.download=name;if(className)a.className=className;return a;
+  }
+  function triggerBrowserDownload(url,name,message) {
+    fileLink(url,name).click();
+    toast(message);
+  }
+  function isPickerWriteBlocked(error) {
+    return error?.name==='NotAllowedError'||error?.name==='SecurityError'||
+      /createWritable|not allowed by the user agent|platform in the current context/i.test(String(error?.message||error||''));
+  }
+  function summarizeError(error) {
+    const raw=String(error?.message||error||'發生未知錯誤').trim();
+    const firstLine=raw.split(/\r?\n/).map(line=>line.trim()).find(Boolean)||raw;
+    return firstLine.length>140?firstLine.slice(0,137)+'…':firstLine;
   }
   function artifactSaveButton(url,name,kind,label,className='primary') {
     const extension='.'+kind.toLowerCase();
     const button=document.createElement('button');button.className='button '+className+' result-save';button.textContent=label;
     button.addEventListener('click',async()=>{
+      if(state.busy||button.disabled)return;
+      button.dataset.saving='true';button.disabled=true;
       try {
         if(!window.showSaveFilePicker) {
-          fileLink(url,name).click();
-          toast('瀏覽器已開始下載；可在瀏覽器下載設定中啟用每次詢問儲存位置。');
+          triggerBrowserDownload(url,name,'瀏覽器已開始下載 '+name+'；可在瀏覽器下載設定中啟用每次詢問儲存位置。');
           return;
         }
-        const handle=await window.showSaveFilePicker({suggestedName:name,types:[{description:'AutoCAD '+kind,accept:{'application/octet-stream':[extension]}}]});
-        button.disabled=true;button.textContent='正在儲存…';
-        const response=await fetch(url);if(!response.ok)throw new Error('無法讀取已驗證的 '+kind+'（HTTP '+response.status+'）。');
-        const writable=await handle.createWritable();
-        try { await writable.write(await response.blob());await writable.close(); }
+        let handle,writable;
+        try {
+          handle=await window.showSaveFilePicker({suggestedName:name,types:[{description:'AutoCAD '+kind,accept:{'application/octet-stream':[extension]}}]});
+          button.textContent='正在儲存…';
+          writable=await handle.createWritable();
+        } catch(error) {
+          if(error?.name==='AbortError')return;
+          if(isPickerWriteBlocked(error)) {
+            triggerBrowserDownload(url,name,'此瀏覽器不允許直接寫入指定路徑，已自動改為瀏覽器下載：'+name);
+            return;
+          }
+          throw error;
+        }
+        try {
+          const response=await fetch(url);if(!response.ok)throw new Error('無法讀取已驗證的 '+kind+'（HTTP '+response.status+'）。');
+          await writable.write(await response.blob());await writable.close();
+        }
         catch(error) { await writable.abort().catch(()=>{});throw error; }
-        button.textContent='已儲存至選擇的位置 ✓';toast(kind+' 已儲存至你選擇的位置。');
+        toast(kind+' 已儲存至你選擇的位置。');
       } catch(error) {
         if(error?.name==='AbortError')return;
-        button.disabled=false;button.textContent='重新選擇儲存位置';showError('儲存 '+kind+' 失敗',error);
+        showError('儲存 '+kind+' 失敗',error);
+      } finally {
+        delete button.dataset.saving;
+        button.disabled=state.busy;button.textContent=label;
       }
     });
     return button;
   }
   const saveButton = (url,name) => artifactSaveButton(url,name,'DWG','儲存標準化 DWG（主要成果）');
 
+  function showDwsSave(result) {
+    const {dws,download_prefix:prefix}=result,statusNode=state.dwsStatusNode;
+    statusNode.classList.remove('failed');
+    statusNode.textContent='DWS 已通過 AutoCAD 實際載入驗收，可另存重用。';
+    if(dws.validation)statusNode.append(' ',fileLink(prefix+dws.validation,'DWS 驗證報告'));
+    $('#results .result-actions').append(
+      artifactSaveButton(prefix+dws.output,dws.output,'DWS','另存已驗證 DWS','secondary'),
+      fileLink(prefix+dws.output,'直接下載 DWS','result-direct-link')
+    );
+  }
   async function saveDws() {
-    const result=state.verifiedDwgResult,statusNode=state.dwsStatusNode,button=$('#dws-btn');
-    if(!result||!statusNode||button.disabled)return;
-    const suggested=result.output.replace(/_standardized\.dwg$/i,'_layer_mapping.dws');
-    let handle=null;
-    try {
-      if(window.showSaveFilePicker)handle=await window.showSaveFilePicker({suggestedName:suggested,
-        types:[{description:'AutoCAD Drawing Standards',accept:{'application/octet-stream':['.dws']}}]});
-      button.disabled=true;button.textContent='正在產生並以 AutoCAD 載入驗收…';
-      let dws=result.dws;
-      if(!dws?.report?.dws?.actual_autocad_load) {
-        dws=await jsonPost(result.dws_endpoint,{});
-        if(dws.status!=='PASS')throw Object.assign(new Error(dws.detail||dws.message),{dwsFailure:true});
+    const result=state.verifiedDwgResult,statusNode=state.dwsStatusNode;
+    if(!result||!statusNode||$('#dws-btn').disabled)return;
+    await runOperation('正在產生 DWS 並以 AutoCAD 2026 載入驗證',async valid=>{
+      statusNode.classList.remove('failed');
+      statusNode.textContent='正在產生 DWS 並執行 AutoCAD 2026 Laytrans.arx 實際載入驗收（優先借用已開啟的 AutoCAD；若未開啟或隔離將自動於背景啟動獨立 acad.exe，約需 15–45 秒）…';
+      try {
+        const dws=await jsonPost(result.dws_endpoint,{});
+        if(!valid())return;
+        if(dws.status!=='PASS'||!dws.report?.dws?.actual_autocad_load)throw new Error(dws.detail||dws.message||'DWS 未通過載入驗證。');
         result.dws=dws;
+        showDwsSave(result);
+        toast('DWS 已通過驗證，可另存或直接下載。');
+      } catch(error) {
+        if(valid()) {
+          statusNode.classList.add('failed');
+          statusNode.textContent='DWG 已完成、DWS 未產生。'+summarizeError(error);
+        }
+        throw error;
       }
-      const url=result.download_prefix+dws.output;
-      if(!handle) {
-        fileLink(url,dws.output).click();
-        statusNode.textContent='DWS 已由 AutoCAD 實際載入驗收；瀏覽器已開始下載。';
-      } else {
-        const response=await fetch(url);if(!response.ok)throw new Error('無法讀取已驗證的 DWS（HTTP '+response.status+'）。');
-        const writable=await handle.createWritable();
-        try {await writable.write(await response.blob());await writable.close();}
-        catch(error){await writable.abort().catch(()=>{});throw error;}
-        statusNode.textContent='DWS 已由 AutoCAD 實際載入驗收，並儲存至選擇的位置。';
-      }
-      button.textContent='DWS 已儲存 ✓';
-      if(dws.validation&&!statusNode.querySelector('a'))statusNode.append(' ',fileLink(result.download_prefix+dws.validation,'DWS Validation JSON'));
-      toast('DWS 已產生、通過 AutoCAD 實際載入驗收並完成儲存。');
-    } catch(error) {
-      if(error?.name==='AbortError')return;
-      button.disabled=false;button.textContent='重新產生／另存 DWS';
-      if(error?.dwsFailure) {
-        statusNode.textContent='DWG 已完成、DWS 未產生。'+(error.message?' '+error.message:'');
-        statusNode.classList.add('failed');toast('DWG 已完成、DWS 未產生。',true);
-      } else showError('儲存 DWS 失敗',error);
-    }
+    },saveDws);
   }
   async function request(endpoint,options={}) {
     const response=await fetch(endpoint,options);
-    const data=await response.json().catch(()=>({}));
     if(!response.ok) {
+      const data=await response.json().catch(()=>({}));
       const detail=typeof data.detail==='string'?data.detail:JSON.stringify(data.detail||data);
-      throw new Error(detail || 'HTTP '+response.status);
+      throw Object.assign(new Error(detail || 'HTTP '+response.status),{status:response.status});
     }
-    return data;
+    return response.json();
   }
   const jsonPost = (endpoint,body) => request(endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   function toast(message,isError=false) {
@@ -208,27 +277,32 @@
     $('#operation').classList.remove('failed');
   }
   function showError(title,error,retry) {
-    setText('#error-title',title);setText('#error-message',error.message||error);
+    const full=String(error?.message||error||'發生未知錯誤');
+    setText('#error-title',title);setText('#error-message',full);
     $('#error-panel').hidden=false;state.retry=retry;
     $('#retry-btn').hidden=!retry;$('#operation').classList.add('failed');
-    toast(title+'：'+(error.message||error),true);
+    toast(title+'：'+summarizeError(full),true);
   }
   function syncControls() {
     const c=counts(),busy=state.busy,loaded=!!state.inventory,ready=state.initialized;
     $('#workbench').setAttribute('aria-busy',String(busy));
     for(const id of ['demo-btn','import-btn','input-file']) $('#'+id).disabled=busy||!ready;
     $('#quick-flow-btn').disabled=busy||!ready;
-    for(const id of ['restore-review','discard-review','review-drafts','resume-save'])$('#'+id).disabled=busy||!ready;
+    for(const id of ['restore-with-standard','backup-review','discard-review','review-drafts','resume-save','cleanup-btn'])$('#'+id).disabled=busy||!ready;
+    $('#restore-review').disabled=busy||!ready||draftSourceRemoved(pendingReview);
     for(const id of ['standard-btn','standard-file','rescore-btn','model-suggest-btn','export-btn']) $('#'+id).disabled=busy||!loaded;
     $('#model-suggest-btn').disabled=busy||!loaded||!state.semantic.available;
     $('#convert-btn').disabled=busy||!canConvert();
     const dwsButton=$('#dws-btn'),dwsReady=!!state.verifiedDwgResult;
-    dwsButton.disabled=busy||!dwsReady;
+    const dwsVerified=state.verifiedDwgResult?.dws?.report?.dws?.actual_autocad_load===true;
+    dwsButton.disabled=busy||!dwsReady||dwsVerified;
+    for(const button of document.querySelectorAll('#results .result-save'))button.disabled=busy||button.dataset.saving==='true';
     if(!dwsReady) {
-      dwsButton.textContent=state.inventory?.filetype==='DXF'?'匯出 DWS（僅適用 DWG）':'匯出 DWS（需先完成 DWG）';
+      dwsButton.textContent=state.inventory?.filetype==='DXF'?'產生 DWS（僅適用 DWG）':'產生 DWS（需先完成 DWG）';
       dwsButton.title=state.inventory?.filetype==='DXF'?'DWS 僅適用原生 DWG':'需先完成並驗證 DWG';
-    } else if(!/正在|已儲存|重新/.test(dwsButton.textContent)) {
-      dwsButton.textContent='匯出 DWS';dwsButton.title='產生並另存經 AutoCAD 實際載入驗證的 DWS';
+    } else {
+      dwsButton.textContent=dwsVerified?'DWS 已驗證':busy&&state.stage.includes('DWS')?'正在驗證 DWS…':'產生 DWS';
+      dwsButton.title='產生可重用 DWS，並透過 AutoCAD 2026（優先借用現有視窗，否則自動於背景啟動獨立 acad.exe）實際載入 Laytrans.arx 驗收';
     }
     $('#undo-btn').disabled=busy||!state.undo;
     $('#bulk-stage').disabled=busy||!state.selected.size||!state.activeTarget;
@@ -284,7 +358,8 @@
   function remember(label) { state.undo=snapshot(label); }
   function invalidateResult() {
     state.revision++;state.verifiedDwgResult=null;state.dwsStatusNode=null;
-    $('#results').hidden=true;queueReviewSave();
+    for(const id of ['results','mapping-result','model-result'])$('#'+id).hidden=true;
+    queueReviewSave();
   }
   function undo() {
     if(state.busy||!state.undo)return;
@@ -293,10 +368,12 @@
       suggestionEngine:previous.suggestionEngine,selected:previous.selected,focused:previous.focused,drafts:previous.drafts,activeTarget:previous.activeTarget,undo:null});
     invalidateResult();updateProfile();render();toast('已復原：'+previous.label);
   }
-  async function choose(title,message,choices) {
+  async function choose(title,message,choices,option='') {
     if($('#decision-dialog').open)return 'cancel';
     const dialog=$('#decision-dialog');dialog.returnValue='cancel';
     setText('#dialog-title',title);setText('#dialog-message',message);
+    $('#dialog-option').hidden=!option;$('#dialog-checkbox').checked=false;
+    setText('#dialog-option-label',option);
     $('#dialog-actions').replaceChildren();
     for(const [value,label] of [['cancel','取消'],...choices]) {
       const button=document.createElement('button');button.className='button '+(value==='cancel'?'secondary':'primary');
@@ -321,6 +398,7 @@
   function buildInventoryIndex() {
     drawingKey='';
     state.rowByName=new Map(rows().map(row=>[row.name,row]));
+    state.rowIndexes=new Map(rows().map((row,index)=>[row.name,index]));
     state.searchIndex=new Map(rows().map(row=>[row.name,[row.name,...Object.keys(row.types||{}),...Object.keys(row.block_names||{})].join(' ').toLowerCase()]));
     state.geometries.clear();state.background=[];
     // Bound context drawing globally, not independently per source layer.
@@ -336,7 +414,7 @@
     flushReview();
     clearTimeout(searchTimer);
     clearTimeout(reviewTimer);lastReview='';reviewIdentity=null;reviewPaused=false;$('#resume-save').hidden=true;
-    for(const id of ['restore-review','discard-review','review-resume-note','review-drafts'])$('#'+id).hidden=true;
+    for(const id of ['restore-review','restore-with-standard','backup-review','discard-review','review-resume-note','review-drafts'])$('#'+id).hidden=true;
     state.inventory=result.inventory;state.standard=result.standard;state.standardLabel='default';
     state.suggestions=new Map(result.suggestions.map(s=>[s.source,s]));state.suggestionEngine='rules';
     state.actions=C.createActions(rows());state.drafts.clear();state.selected.clear();state.undo=null;
@@ -384,7 +462,8 @@
     $('#bulk-stage').title=state.activeTarget?'指定至 '+state.activeTarget:'請先點選標準目標';
     setText('#accept-suggestions','採用所有圖層的 '+applicable().length+' 個建議');
     setText('#model-suggest-btn',state.semantic.available?'模型判定':'模型未設定');
-    setText('#model-note',state.semantic.available?'模型 '+state.semantic.model+' · 啟動時傳送抽取證據與標準；不傳原始圖面。':'模型未設定；目前僅有規則建議，仍須人工確認。');
+    setText('#model-note',state.semantic.available?'模型 '+state.semantic.model+' · 送出前可核對傳送範圍。':
+      state.semantic.configuration_error||'模型未設定；目前只有規則建議。');
     const labels={all:'全部圖層',suggested:'有建議待確認',unknown:'待人工判讀',pending:'全部待審核',approved:'人工已審核',protected:'系統保護'};
     setText('#filter-label',labels[state.filter]);
     for(const [id,active] of [['nav-mapping',state.filter==='all'],['nav-review',state.filter==='pending']]) {
@@ -405,7 +484,8 @@
     const node=document.createElement('div');node.className='layer-row'+(row.protected?' is-protected':'');node.dataset.source=row.name;
     node.innerHTML='<input class="row-check" type="checkbox" aria-label="勾選 '+esc(row.name)+'"><button class="source-button" aria-label="檢視 '+esc(row.name)+' 的證據" aria-controls="inspect-name" draggable="false"><i class="swatch" aria-hidden="true"></i><span class="source-copy"><strong class="name-text">'+esc(row.name)+'</strong><small class="sub-row">'+Number(row.total||0).toLocaleString()+' 個物件 · '+esc(Object.keys(row.types||{}).slice(0,3).join(' / ')||'空白')+'</small></span><span class="badge"></span></button>';
     node.querySelector('.swatch').style.backgroundColor=colorACI[row.color?.aci]||'#7a8995';
-    const infoId='source-info-'+rows().indexOf(row),statusId='source-status-'+rows().indexOf(row);
+    const index=state.rowIndexes.get(row.name);
+    const infoId='source-info-'+index,statusId='source-status-'+index;
     node.querySelector('.sub-row').id=infoId;node.querySelector('.badge').id=statusId;
     node.querySelector('.source-button').setAttribute('aria-describedby',infoId+' '+statusId);
     node.querySelector('.source-button').addEventListener('click',()=>{if(!state.busy)focusRow(row.name);});
@@ -595,7 +675,7 @@
     if(state.busy||!state.inventory)return;
     await runOperation('正在驗證圖層標準',async valid=>{
       const standard=JSON.parse(await file.text());
-      const result=await jsonPost('/api/suggest',{inventory:state.inventory,standard});
+      const result=await jsonPost('/api/jobs/'+state.inventory.job_id+'/suggest',{standard});
       if(!valid())return;
       const compatible=C.compatibleActions(rows(),state.actions,state.standard,result.standard);
       const draftActions=new Map([...state.drafts].map(([source,target])=>[source,{source,target,decision:'map'}]));
@@ -648,7 +728,7 @@
   async function rescoreSuggestions() {
     if(state.busy||!state.inventory)return;
     await runOperation('正在依名稱與內容證據重新判讀',async valid=>{
-      const result=await jsonPost('/api/suggest',{inventory:state.inventory,standard:state.standard});
+      const result=await jsonPost('/api/jobs/'+state.inventory.job_id+'/suggest',{standard:state.standard});
       if(!valid())return;
       remember('重新判讀建議');
       state.suggestions=new Map(result.suggestions.map(s=>[s.source,s]));state.suggestionEngine='rules';
@@ -656,14 +736,19 @@
     },rescoreSuggestions);
   }
   async function modelSuggest() {
-    if(!state.inventory||!state.semantic.available)return false;
+    if(state.busy||!state.inventory||!state.semantic.available)return false;
+    const answer=await choose('開始模型辨識',
+      '模型 '+state.semantic.model+' 將接收核准標準、圖層名稱與屬性、物件與圖塊統計、屬性標籤及正規化幾何。\n\n傳送至 '+state.semantic.base_url,
+      [['recognize','傳送並辨識']],'這次也傳送原始文字與圖塊屬性值樣本');
+    if(answer!=='recognize')return false;
+    const includeText=$('#dialog-checkbox').checked;
     let completed=false;
     await runOperation('正在執行模型語意判定',async valid=>{
-      const result=await jsonPost('/api/jobs/'+state.inventory.job_id+'/semantic-suggest',{standard:state.standard});
+      const result=await jsonPost('/api/jobs/'+state.inventory.job_id+'/semantic-suggest',{standard:state.standard,include_text_samples:includeText});
       if(!valid())return;
       remember('模型建議更新');
       state.suggestions=new Map(result.suggestions.map(s=>[s.source,s]));state.suggestionEngine=result.engine||'semantic-model';
-      state.revision++;render();const box=$('#results');box.hidden=false;box.replaceChildren();
+      state.revision++;render();const box=$('#model-result');box.hidden=false;box.replaceChildren();
       const title=document.createElement('strong');title.textContent=result.engine==='rules'?'名稱規則已完成對應；建議仍需人工確認。':'模型已完成語意判定；明確名稱對應沿用規則，建議仍需人工確認。';box.append(title);
       if(result.download)box.append(fileLink(result.download,result.receipt||'模型判定稽核 JSON'));
       toast(result.engine==='rules'?'名稱規則已完成對應；請檢視後採用建議。':'模型判定完成；請先檢視內容證據，再採用建議。');
@@ -693,10 +778,6 @@
       return;
     }
     if(state.semantic.available&&state.suggestionEngine!=='semantic-model') {
-      const answer=await choose('開始模型辨識',
-        '將把抽取後的圖層名稱、屬性、物件類型、文字／屬性樣本與正規化幾何樣本傳給 '+state.semantic.model+'；不會傳送原始 DWG。模型只會從目前核准標準提出建議，建議仍需你核准。',
-        [['recognize','開始辨識']]);
-      if(answer!=='recognize')return;
       if(!await modelSuggest())return;
     }
     const candidates=applicable(),before=counts(),engine=state.suggestionEngine==='semantic-model'?'模型':'規則';
@@ -739,10 +820,61 @@
     if(!state.inventory)return;
     await runOperation('正在匯出映射',async valid=>{
       const result=await jsonPost('/api/jobs/'+state.inventory.job_id+'/plan',payload());if(!valid())return;
-      const box=$('#results');box.hidden=false;box.replaceChildren();
+      const box=$('#mapping-result');box.hidden=false;box.replaceChildren();
       box.append(result.approved?'✓ 完整映射已建立。':'映射草稿已建立；審核未完成，尚不可轉換。',fileLink(result.download,'下載 Mapping JSON'));
       toast('映射已匯出。');
     },exportPlan);
+  }
+  async function reviewWorkspaceCleanup() {
+    await runOperation('正在檢查過期暫存',async valid=>{
+      const {retention_days:days,jobs}=await request('/api/workspace/cleanup');
+      if(!valid())return;
+      const currentJob=state.inventory?.job_id||new URLSearchParams(location.search).get('result_job');
+      const candidates=jobs.filter(job=>job.job_id!==currentJob);
+      if(!candidates.length) {
+        toast('目前沒有閒置滿 '+days+' 天的可清理工作。');
+        return;
+      }
+      const dialog=$('#cleanup-dialog'),list=$('#cleanup-jobs'),confirm=$('#cleanup-confirm'),selectAll=$('#cleanup-select-all');
+      setText('#cleanup-description','閒置滿 '+days+' 天的暫存工作。請確認圖檔已另存，再選擇要清理的工作。');
+      const rows=candidates.map(job=>{
+        const item=document.createElement('label'),check=document.createElement('input'),copy=document.createElement('span');
+        const name=document.createElement('strong'),detail=document.createElement('small');
+        check.type='checkbox';check.value=job.job_id;
+        name.textContent=job.filename;
+        detail.textContent='最後使用 '+new Date(job.last_used).toLocaleString('zh-TW')+(job.has_outputs?' · 含圖檔成果':'');
+        copy.append(name,detail);item.append(check,copy);
+        return {item,check};
+      });
+      list.replaceChildren(...rows.map(row=>row.item));
+      const selected=()=>rows.filter(row=>row.check.checked).map(row=>row.check.value);
+      function updateSelection() {
+        const count=selected().length;
+        confirm.disabled=count===0;
+        confirm.textContent=count?'清理 '+count+' 項工作':'清理所選工作';
+        selectAll.checked=count===rows.length;selectAll.indeterminate=count>0&&count<rows.length;
+      }
+      list.onchange=updateSelection;
+      selectAll.onchange=()=>{
+        for(const row of rows)row.check.checked=selectAll.checked;
+        updateSelection();
+      };
+      updateSelection();
+      dialog.returnValue='cancel';
+      const decision=new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue),{once:true}));
+      dialog.showModal();$('#cleanup-cancel').focus();
+      if(await decision!=='remove'||!valid()||!selected().length)return;
+      state.stage='正在清理所選暫存';syncControls();
+      const result=await jsonPost('/api/workspace/cleanup',{job_ids:selected()});
+      if(!valid())return;
+      markRemovedDraftSources(result.removed);
+      const summary='已清理 '+result.removed.length+' 項'+(result.skipped.length?'，保留 '+result.skipped.length+' 項':'')+'。';
+      if(result.failed.length) {
+        const paths=Object.values(result.retained_paths||{}).flat();
+        throw new Error(summary+' '+result.failed.length+' 項清理未完成。'+(paths.length?'\n殘留位置\n'+paths.join('\n'):''));
+      }
+      toast(summary);
+    },reviewWorkspaceCleanup);
   }
   function showVerifiedResult(result,format) {
     state.verifiedDwgResult=format==='DWG'?result:null;state.dwsStatusNode=null;
@@ -755,25 +887,54 @@
     if(format==='DWG') {
       const actions=document.createElement('div');actions.className='result-actions';
       const dwsStatus=document.createElement('p');dwsStatus.className='dws-status';
-      dwsStatus.textContent=result.dws?.report?.dws?.actual_autocad_load?'DWS 已通過 AutoCAD 實際載入驗收，可另存重用。':'DWS 為額外選項；產生失敗不影響上方已驗證 DWG。';
+      dwsStatus.textContent='選配項目：因 AutoCAD 圖層轉換器（Laytrans.arx）無法在 Core Console 執行，產生 DWS 時會優先借用本機已開啟的 AutoCAD 2026 驗收；若未開啟或權限隔離，將自動在背景啟動獨立 acad.exe 完成驗收並關閉，絕不修改原始圖面或已驗證 DWG。';
       state.dwsStatusNode=dwsStatus;
-      actions.append(saveButton(result.download_prefix+result.output,result.output));
+      actions.append(saveButton(result.download_prefix+result.output,result.output),fileLink(result.download_prefix+result.output,'直接下載 DWG','result-direct-link'));
       box.append(actions,dwsStatus);
+      if(result.dws?.report?.dws?.actual_autocad_load===true)showDwsSave(result);
     } else box.append(fileLink(result.download_prefix+result.output,'下載 '+result.output));
     const audit=document.createElement('div');audit.className='result-audit';audit.append('稽核檔：',fileLink(result.download_prefix+result.mapping,'mapping.json'),fileLink(result.download_prefix+result.validation,'validation.json'));box.append(audit);
     syncControls();
   }
+  async function recoverConversion(jobUrl,runId,valid,connectionError) {
+    const deadline=Date.now()+30_000;
+    let remaining=deadline-Date.now();
+    while(valid()&&remaining>0) {
+      let status;
+      try {
+        status=await request(jobUrl+'/runs/'+runId,{
+          cache:'no-store',signal:AbortSignal.timeout(Math.min(5_000,remaining))
+        });
+      } catch(error) {
+        if(error.status&&![408,429,500,502,503,504].includes(error.status))throw error;
+      }
+      if(status!==undefined) {
+        if(status?.run_id!==runId)throw connectionError;
+        if(status.status==='verified')return status.result;
+        if(status.status==='failed')throw new Error(status.detail||'本次轉換失敗。');
+        if(status.status!=='running')throw connectionError;
+      }
+      remaining=deadline-Date.now();
+      if(remaining>0)await new Promise(resolve=>setTimeout(resolve,Math.min(1000,remaining)));
+      remaining=deadline-Date.now();
+    }
+    throw new Error('仍在等待本次轉換的驗證。轉換識別碼 '+runId+'。');
+  }
   async function convert() {
-    if(!canConvert())return;
+    if(state.busy||$('#decision-dialog').open||!canConvert())return;
     const format=state.inventory.filetype;
+    invalidateResult();
     await runOperation('正在另存 '+format+' 副本並執行回讀驗證',async valid=>{
-      const job=state.inventory.job_id;
+      const jobUrl='/api/jobs/'+state.inventory.job_id,runId=crypto.randomUUID();
+      const query='?run_id='+runId;
       let result;
-      try { result=await jsonPost('/api/jobs/'+job+'/convert',payload()); }
+      try { result=await jsonPost(jobUrl+'/convert'+query,payload()); }
       catch(error) {
-        const recovered=await request('/api/jobs/'+job+'/result').catch(()=>null);
-        if(!recovered?.report || recovered.report.status!=='PASS')throw error;
-        result=recovered;
+        if(error.status)throw error;
+        result=await recoverConversion(jobUrl,runId,valid,error);
+      }
+      if(result?.run_id!==runId || result.report?.status!=='PASS') {
+        throw new Error('無法核對本次轉換的驗證成果。');
       }
       if(!valid())return;
       showVerifiedResult(result,format);
@@ -906,17 +1067,38 @@
   $('#undo-btn').addEventListener('click',undo);
   $('#export-btn').addEventListener('click',exportPlan);
   $('#dws-btn').addEventListener('click',saveDws);
+  $('#cleanup-btn').addEventListener('click',reviewWorkspaceCleanup);
   $('#convert-btn').addEventListener('click',convert);
   $('#retry-btn').addEventListener('click',()=>{if(!state.busy)state.retry?.();});
   $('#dismiss-error').addEventListener('click',()=>{clearError();syncControls();});
   $('#review-drafts').addEventListener('change',offerSavedReviews);
-  $('#restore-review').addEventListener('click',restoreSavedReview);
+  $('#restore-review').addEventListener('click',()=>restoreSavedReview());
+  $('#restore-with-standard').addEventListener('click',()=>{
+    if(state.busy||!pendingReview||draftSourceRemoved(pendingReview))return;
+    restoreStandardReview=pendingReview;
+    $('#restore-standard-file').click();
+  });
+  $('#restore-standard-file').addEventListener('cancel',()=>{restoreStandardReview=null;});
+  $('#restore-standard-file').addEventListener('change',event=>{
+    const file=event.target.files[0];event.target.value='';
+    const record=restoreStandardReview;restoreStandardReview=null;
+    if(file&&record)restoreSavedReview(record,file);
+  });
+  $('#backup-review').addEventListener('click',()=>{
+    if(state.busy||!pendingReview||!draftSourceRemoved(pendingReview))return;
+    const filename=String(pendingReview.filename||'layerlab').replace(/[\\/:*?"<>|]/g,'_')+'.review.json';
+    const blob=new Blob([JSON.stringify(pendingReview,null,2)],{type:'application/json'});
+    const url=URL.createObjectURL(blob);
+    fileLink(url,filename).click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    toast('已開始下載草稿 JSON。');
+  });
   $('#discard-review').addEventListener('click',async()=>{
     if(state.busy||!pendingReview)return;
     const job=pendingReview.identity.jobId;
     if(await choose('刪除保存草稿','只刪除 '+pendingReview.filename+' 的瀏覽器審核草稿；來源圖面與已驗證輸出不受影響。',
       [['discard','刪除這份保存草稿']])!=='discard')return;
-    try {localStorage.removeItem(REVIEW_PREFIX+job);offerSavedReviews();}catch {reviewStatus('無法刪除瀏覽器草稿。',true);}
+    try {localStorage.removeItem(REVIEW_PREFIX+job);removedDraftSources.delete(job);offerSavedReviews();}catch {reviewStatus('無法刪除瀏覽器草稿。',true);}
   });
   $('#resume-save').addEventListener('click',async()=>{
     if(state.busy)return;
@@ -927,6 +1109,9 @@
   window.addEventListener('storage',event=>{
     if(!state.inventory){offerSavedReviews();return;}
     if(event.key!==REVIEW_PREFIX+state.inventory.job_id)return;
+    try {
+      if(JSON.parse(event.newValue)?.sourceRemoved===true)removedDraftSources.add(state.inventory.job_id);
+    } catch {}
     reviewPaused=true;reviewDirty=true;clearTimeout(reviewTimer);$('#resume-save').hidden=false;
     reviewStatus('另一個分頁已更新或刪除此草稿，本頁暫停自動保存。可先匯出映射，再選擇使用哪份進度。',true);
   });

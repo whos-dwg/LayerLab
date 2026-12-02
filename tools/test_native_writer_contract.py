@@ -21,6 +21,7 @@ class NativeWriterContractTests(unittest.TestCase):
             '[CommandMethod("LAYERLABCREATEDWS"', 1
         )[0]
         cls.script = SCRIPT.read_text(encoding="utf-8")
+        cls.runner = SCRIPT.with_name("native-common.ps1").read_text(encoding="utf-8")
 
     def test_writer_does_not_rescan_mutated_database(self):
         self.assertEqual(self.writer.count("CaptureDatabase(database)"), 1)
@@ -52,7 +53,9 @@ class NativeWriterContractTests(unittest.TestCase):
         cleanup = self.script.index("-SuccessMarker 'cleanup:pass'")
         validation = self.script.index("-SuccessMarker 'validate:pass'")
         self.assertLess(cleanup, validation)
-        self.assertIn("Wait-Process -Id $process.Id -Timeout 20", self.script)
+        self.assertIn("$process.WaitForExit(20000)", self.runner)
+        self.assertIn('MarkStagePassed("cleanup:pass")', self.cleanup)
+        self.assertNotIn("Select-String", self.runner)
 
     def test_expectation_and_validation_record_the_policy(self):
         self.assertIn('verification_policy = "independent_save_reopen_process"', self.writer)

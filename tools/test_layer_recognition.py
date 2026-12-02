@@ -1,11 +1,14 @@
 """Behavior checks for suffix conventions, content evidence and abstention."""
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/dwg-layer-standardizer'))
+PACKAGE = Path(__file__).resolve().parents[1] / 'src/dwg-layer-standardizer'
+sys.path.insert(0, str(PACKAGE))
 from cadlayer.engine import suggest
 from cadlayer.semantic import _geometry_summary, semantic_suggest
 
@@ -34,6 +37,39 @@ def classify(name, types=None, standard=STANDARD, **kwargs):
 
 
 class LayerRecognitionTests(unittest.TestCase):
+    def test_standalone_sidecar_preserves_utf8_and_legacy_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            inventory_path = folder / 'synthetic.inventory.json'
+            standard_path = folder / 'standard.json'
+            output = folder / 'synthetic.native.suggestions.json'
+            inventory = {'sha256': 'test-digest', 'layers': [layer('門')]}
+            inventory_path.write_text(json.dumps(inventory, ensure_ascii=False), encoding='utf-8')
+            standard_path.write_text(json.dumps(STANDARD), encoding='utf-8-sig')
+            command = [sys.executable, '-B', '-m', 'cadlayer.recognition',
+                       str(inventory_path), str(standard_path), str(output)]
+            subprocess.run(command, cwd=PACKAGE, check=True, capture_output=True)
+            content = output.read_bytes()
+            receipt = json.loads(content)
+            row, = receipt['suggestions']
+            self.assertEqual(receipt['inventory_sha256'], 'test-digest')
+            self.assertEqual(row.pop('suggested_target'), 'A-door')
+            self.assertEqual(row, suggest(inventory, STANDARD)[0])
+            self.assertIn(row['reason'].encode('utf-8'), content)
+            repeated_call = subprocess.run(command, cwd=PACKAGE, capture_output=True)
+            self.assertNotEqual(repeated_call.returncode, 0)
+            self.assertEqual(output.read_bytes(), content)
+            self.assertEqual(set(folder.iterdir()), {inventory_path, standard_path, output})
+
+    def test_standard_can_replace_whole_name_conventions(self):
+        custom = {**STANDARD, 'recognition': {'layer_conventions': {'CUSTOM-NOTE': 'a-text'}}}
+        row = classify('ＣＵＳＴＯＭ－ＮＯＴＥ', standard=custom)
+        self.assertEqual((row['target'], row['match_method']), ('A-text', 'user_convention'))
+        self.assertNotEqual(classify('SITE', standard=custom)['match_method'], 'user_convention')
+        invalid = {**STANDARD, 'recognition': {'layer_conventions': {'custom': 'unknown-layer'}}}
+        with self.assertRaisesRegex(ValueError, 'layer_conventions'):
+            classify('custom', standard=invalid)
+
     def test_demo_and_custom_annotation_categories_do_not_require_text_suffix(self):
         demo = {'layers': [target('STD-ANNOTATION', 'annotation')]}
         custom = {'layers': [target('NOTES', 'annotation')]}

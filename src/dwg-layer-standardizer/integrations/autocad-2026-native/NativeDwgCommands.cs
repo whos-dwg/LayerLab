@@ -91,6 +91,7 @@ public sealed class NativeDwgCommands
             });
             document.Editor.WriteMessage($"\nLAYERLAB_DWG_WRITE_OK mapped={execution.MappedEntities} output={outputPath}");
             Trace("command:stage1-pass");
+            MarkStagePassed("command:stage1-pass");
         }
         catch
         {
@@ -208,6 +209,7 @@ public sealed class NativeDwgCommands
                 validation_file = Path.GetFileName(validationPath)
             });
             Trace("validate:pass");
+            MarkStagePassed("validate:pass");
             document.Editor.WriteMessage($"\nLAYERLAB_DWG_VALIDATE_OK output={outputPath}");
         }
         catch (System.Exception exception)
@@ -215,7 +217,10 @@ public sealed class NativeDwgCommands
             Trace($"validate:fail:{exception.GetType().FullName}:{exception.Message}");
             DeleteIfPresent(validationPath);
             DeleteIfPresent(receiptPath);
-            throw;
+            // Rethrowing a Save/Reopen mismatch here caused Core Console to exit
+            // with an access violation. The runner rejects the missing pass marker,
+            // and returning lets the script restore TRUSTEDPATHS before it exits.
+            document.Editor.WriteMessage($"\nLAYERLAB_DWG_VALIDATE_FAILED {exception.Message}");
         }
     }
 
@@ -252,6 +257,7 @@ public sealed class NativeDwgCommands
             if (!ComputeSha256(sourcePath).Equals(sourceHash, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Source DWG changed during mapped-source cleanup.");
             Trace("cleanup:pass");
+            MarkStagePassed("cleanup:pass");
             document.Editor.WriteMessage(
                 $"\nLAYERLAB_DWG_CLEANUP_OK removed={expectation.RemovedSourceLayers.Count} output={outputPath}");
         }
@@ -290,6 +296,7 @@ public sealed class NativeDwgCommands
             dws.SaveAs(outputPath, DwgVersion.Current);
             VerifyDwsFile(outputPath, mapping, standard);
             Trace("dws:create:pass");
+            MarkStagePassed("dws:create:pass");
             document.Editor.WriteMessage($"\nLAYERLAB_DWS_CREATE_OK output={outputPath}");
         }
         catch
@@ -354,6 +361,7 @@ public sealed class NativeDwgCommands
                 validation_policy = "actual_autocad_acet_laytrans_load_save_reopen_on_disposable_source_copy"
             });
             Trace("dws:prepare:pass");
+            MarkStagePassed("dws:prepare:pass");
         }
         catch
         {
@@ -412,6 +420,7 @@ public sealed class NativeDwgCommands
             if (!ComputeSha256(sourcePath).Equals(sourceHash, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Source DWG changed during DWS cleanup.");
             Trace("dws:cleanup:pass");
+            MarkStagePassed("dws:cleanup:pass");
         }
         catch (System.Exception exception)
         {
@@ -452,7 +461,7 @@ public sealed class NativeDwgCommands
             // Fail early on layer-state mismatches before the large entity
             // traversal. The document stays locked, and all checks describe
             // the same independently reopened validation copy.
-            VerifyTargetLayers(document.Database, standard, expectation.UsedTargets);
+            VerifyTargetLayers(document.Database, standard, expectation.UsedTargets, requireExactName: false);
             Trace("dws:validate:target-layers-pass");
             VerifyRemovedLayers(document.Database, expectation.RemovedSourceLayers);
             Trace("dws:validate:removed-source-layers-pass");
@@ -487,6 +496,7 @@ public sealed class NativeDwgCommands
                 checked_at = DateTimeOffset.Now.ToString("O")
             });
             Trace("dws:validate:pass");
+            MarkStagePassed("dws:validate:pass");
             document.Editor.WriteMessage($"\nLAYERLAB_DWS_VALIDATE_OK output={dwsPath}");
         }
         catch (System.Exception exception)
@@ -789,7 +799,6 @@ public sealed class NativeDwgCommands
                 }
                 if (string.IsNullOrWhiteSpace(target) || target.Equals(readEntity.Layer, StringComparison.OrdinalIgnoreCase)) continue;
                 var entity = (Entity)transaction.GetObject(entityId, OpenMode.ForWrite, false, true);
-                Trace($"apply:entity:{entity.Handle}:{readEntity.Layer}->{target}");
                 entity.Layer = target;
                 expectedLayers[entity.Handle.ToString()] = target;
                 mappedEntities++;
@@ -874,6 +883,8 @@ public sealed class NativeDwgCommands
                 Trace($"target:existing:{target.Name}");
                 record = (LayerTableRecord)transaction.GetObject(layerTable[target.Name], OpenMode.ForWrite);
                 if (IsProtected(record)) throw new InvalidDataException($"Target resolves to a protected layer: {target.Name}");
+                if (!record.Name.Equals(target.Name, StringComparison.Ordinal))
+                    record.Name = target.Name;
             }
             else
             {
@@ -895,7 +906,8 @@ public sealed class NativeDwgCommands
         }
     }
 
-    private static void VerifyTargetLayers(Database database, StandardDocument standard, HashSet<string> usedTargets)
+    private static void VerifyTargetLayers(Database database, StandardDocument standard, HashSet<string> usedTargets,
+        bool requireExactName = true)
     {
         var definitions = standard.Layers.ToDictionary(x => x.Name, StringComparer.OrdinalIgnoreCase);
         using var transaction = database.TransactionManager.StartOpenCloseTransaction();
@@ -906,6 +918,8 @@ public sealed class NativeDwgCommands
             if (name == "0") continue; // System zero keeps the source drawing's existing properties.
             var expected = definitions[name];
             var actual = (LayerTableRecord)transaction.GetObject(layerTable[name], OpenMode.ForRead);
+            if (requireExactName && !actual.Name.Equals(expected.Name, StringComparison.Ordinal))
+                throw new InvalidDataException($"Saved target layer name does not match the standard: {actual.Name} -> {expected.Name}");
             var lineType = (LinetypeTableRecord)transaction.GetObject(actual.LinetypeObjectId, OpenMode.ForRead);
             if (actual.Color.ColorIndex != expected.Aci ||
                 !lineType.Name.Equals(expected.Linetype, StringComparison.OrdinalIgnoreCase) ||
@@ -1031,6 +1045,38 @@ public sealed class NativeDwgCommands
         }
         switch (entity)
         {
+            case Line line:
+                AppendPoint(builder, line.StartPoint);
+                AppendPoint(builder, line.EndPoint);
+                AppendVector(builder, line.Normal);
+                builder.Append(NormalizeCoordinate(line.Thickness)).Append('|');
+                break;
+            case Arc arc:
+                AppendPoint(builder, arc.Center);
+                AppendPoint(builder, arc.StartPoint);
+                AppendPoint(builder, arc.EndPoint);
+                AppendVector(builder, arc.Normal);
+                builder.Append(NormalizeCoordinate(arc.Radius)).Append('|')
+                    .Append(NormalizeCoordinate(arc.TotalAngle)).Append('|')
+                    .Append(NormalizeCoordinate(arc.Thickness)).Append('|');
+                break;
+            case Circle circle:
+                AppendPoint(builder, circle.Center);
+                AppendVector(builder, circle.Normal);
+                builder.Append(NormalizeCoordinate(circle.Radius)).Append('|')
+                    .Append(NormalizeCoordinate(circle.Thickness)).Append('|');
+                break;
+            case Polyline polyline:
+                AppendPolylineGeometry(builder, polyline);
+                break;
+            case Ellipse ellipse:
+                AppendPoint(builder, ellipse.Center);
+                AppendVector(builder, ellipse.MajorAxis);
+                AppendVector(builder, ellipse.Normal);
+                builder.Append(NormalizeCoordinate(ellipse.RadiusRatio)).Append('|')
+                    .Append(NormalizeCoordinate(ellipse.StartParam)).Append('|')
+                    .Append(NormalizeCoordinate(ellipse.EndParam)).Append('|');
+                break;
             case DBText text:
                 builder.Append(AuthoritativeText(text, text.TextString, transaction)).Append('|');
                 var textAnchor = text.HorizontalMode == TextHorizontalMode.TextLeft &&
@@ -1061,7 +1107,7 @@ public sealed class NativeDwgCommands
                 {
                     AppendPoint(builder, viewport.CenterPoint);
                     AppendPoint(builder, viewport.ViewTarget);
-                    AppendPoint(builder, new Point3d(viewport.ViewDirection.X, viewport.ViewDirection.Y, viewport.ViewDirection.Z));
+                    AppendVector(builder, viewport.ViewDirection);
                     builder.Append(NormalizeCoordinate(viewport.Width)).Append('|')
                         .Append(NormalizeCoordinate(viewport.Height)).Append('|')
                         .Append(NormalizeCoordinate(viewport.ViewHeight)).Append('|')
@@ -1076,16 +1122,46 @@ public sealed class NativeDwgCommands
                     blockReference.IsDynamicBlock ? blockReference.DynamicBlockTableRecord : blockReference.BlockTableRecord,
                     OpenMode.ForRead);
                 builder.Append(definition.Name).Append('|'); AppendPoint(builder, blockReference.Position);
+                AppendVector(builder, blockReference.Normal);
                 builder.Append(blockReference.Rotation.ToString("R", CultureInfo.InvariantCulture)).Append('|')
                     .Append(blockReference.ScaleFactors.X.ToString("R", CultureInfo.InvariantCulture)).Append(',')
                     .Append(blockReference.ScaleFactors.Y.ToString("R", CultureInfo.InvariantCulture)).Append(',')
                     .Append(blockReference.ScaleFactors.Z.ToString("R", CultureInfo.InvariantCulture)).Append('|');
                 break;
         }
-        builder.Append(entity.Color.ColorMethod).Append(':').Append(entity.Color.ColorIndex).Append('|')
-            .Append(entity.Linetype).Append('|').Append((int)entity.LineWeight).Append('|')
+        using var color = entity.Color;
+        builder.Append(color.ColorMethod).Append(':').Append(color.ColorIndex);
+        if (color.ColorMethod == ColorMethod.ByColor)
+            builder.Append(':').Append(color.Red).Append(',').Append(color.Green).Append(',').Append(color.Blue);
+        builder.Append('|').Append(entity.Linetype).Append('|').Append((int)entity.LineWeight).Append('|')
             .Append(entity.Visible).Append('|');
         return builder.ToString();
+    }
+
+    private static void AppendPolylineGeometry(StringBuilder builder, Polyline polyline)
+    {
+        const int maxSampledVertices = 32;
+        var count = polyline.NumberOfVertices;
+        builder.Append(count).Append('|').Append(polyline.Closed).Append('|')
+            .Append(NormalizeCoordinate(polyline.Elevation)).Append('|')
+            .Append(NormalizeCoordinate(polyline.Thickness)).Append('|');
+        AppendVector(builder, polyline.Normal);
+
+        // Bound native calls and the stored signature for very large polylines.
+        // Use all vertices for small polylines, otherwise sample across the entire order.
+        var sampled = Math.Min(count, maxSampledVertices);
+        var vertices = new StringBuilder();
+        for (var i = 0; i < sampled; i++)
+        {
+            var index = (int)((long)i * (count - 1) / Math.Max(1, sampled - 1));
+            var point = polyline.GetPoint2dAt(index);
+            vertices.Append(NormalizeCoordinate(point.X)).Append(',')
+                .Append(NormalizeCoordinate(point.Y)).Append(',')
+                .Append(NormalizeCoordinate(polyline.GetBulgeAt(index))).Append(',')
+                .Append(NormalizeCoordinate(polyline.GetStartWidthAt(index))).Append(',')
+                .Append(NormalizeCoordinate(polyline.GetEndWidthAt(index))).Append('|');
+        }
+        builder.Append(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(vertices.ToString())))).Append('|');
     }
 
     private static string AuthoritativeText(Entity entity, string display, Transaction transaction)
@@ -1321,6 +1397,9 @@ public sealed class NativeDwgCommands
         .Append(NormalizeCoordinate(point.Y)).Append(',')
         .Append(NormalizeCoordinate(point.Z)).Append('|');
 
+    private static void AppendVector(StringBuilder builder, Vector3d vector) =>
+        AppendPoint(builder, new Point3d(vector.X, vector.Y, vector.Z));
+
     private static string NormalizeCoordinate(double value)
     {
         // AutoCAD can rewrite calculated Dimension extents by a few IEEE-754 ULPs
@@ -1342,6 +1421,15 @@ public sealed class NativeDwgCommands
     {
         try { if (File.Exists(path)) File.Delete(path); }
         catch { /* Retain the original exception. */ }
+    }
+
+    private static void MarkStagePassed(string stage)
+    {
+        var path = Environment.GetEnvironmentVariable("LAYERLAB_STAGE_PASS");
+        if (string.IsNullOrWhiteSpace(path)) return;
+        var temporary = path + ".tmp";
+        File.WriteAllText(temporary, stage);
+        File.Move(temporary, path);
     }
 
     private static void Trace(string message)

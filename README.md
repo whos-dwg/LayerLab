@@ -6,7 +6,7 @@
 
 Windows 本機圖層審核工作台 · AutoCAD 2026 原生 DWG · DXF 相容流程
 
-[下載 v1.0.0-preview.4](https://github.com/whos-dwg/LayerLab/releases/tag/v1.0.0-preview.4) · [快速開始](#快速開始) · [操作手冊](src/dwg-layer-standardizer/README.zh-TW.md) · [資料契約](src/dwg-layer-standardizer/references/CONTRACTS.md) · [參與開發](CONTRIBUTING.md)
+[下載 v1.0.0-preview.5](https://github.com/whos-dwg/LayerLab/releases/tag/v1.0.0-preview.5) · [快速開始](#快速開始) · [操作手冊](src/dwg-layer-standardizer/README.zh-TW.md) · [資料契約](src/dwg-layer-standardizer/references/CONTRACTS.md) · [參與開發](CONTRIBUTING.md)
 
 </div>
 
@@ -64,13 +64,13 @@ flowchart LR
 
 ## 下載目前預覽版
 
-目前公開預覽版為 [v1.0.0-preview.4](https://github.com/whos-dwg/LayerLab/releases/tag/v1.0.0-preview.4)，已包含建置警告、辨識相容性、Git hooks 與 DWS 回讀清理修正，並完成實測。
+目前公開預覽版為 [v1.0.0-preview.5](https://github.com/whos-dwg/LayerLab/releases/tag/v1.0.0-preview.5)，整合獨立轉換工作、草稿與暫存保留、逐物件判讀、嵌入式瀏覽器下載及 DWS 背景備援修正。各項實測範圍見[驗證紀錄](docs/VALIDATION.md)。
 
-- [下載原始碼 ZIP](https://github.com/whos-dwg/LayerLab/releases/download/v1.0.0-preview.4/LayerLab-v1.0.0-preview.4-source.zip)
-- [下載 SHA256SUMS.txt](https://github.com/whos-dwg/LayerLab/releases/download/v1.0.0-preview.4/SHA256SUMS.txt)
-- [目前操作手冊](src/dwg-layer-standardizer/README.zh-TW.md) · [此版本驗證紀錄](https://github.com/whos-dwg/LayerLab/blob/v1.0.0-preview.4/docs/VALIDATION.md)
+- [下載原始碼 ZIP](https://github.com/whos-dwg/LayerLab/releases/download/v1.0.0-preview.5/LayerLab-v1.0.0-preview.5-source.zip)
+- [下載 SHA256SUMS.txt](https://github.com/whos-dwg/LayerLab/releases/download/v1.0.0-preview.5/SHA256SUMS.txt)
+- [目前操作手冊](src/dwg-layer-standardizer/README.zh-TW.md) · [此版本驗證紀錄](https://github.com/whos-dwg/LayerLab/blob/v1.0.0-preview.5/docs/VALIDATION.md)
 
-將 ZIP 與校驗檔下載至同一資料夾，以 PowerShell 執行 `Get-FileHash .\LayerLab-v1.0.0-preview.4-source.zip -Algorithm SHA256`，核對結果與 `SHA256SUMS.txt` 一致。這是原始碼包，需依下列步驟安裝相依套件；舊版附件只供歷史參考。
+將 ZIP 與校驗檔下載至同一資料夾，以 PowerShell 執行 `Get-FileHash .\LayerLab-v1.0.0-preview.5-source.zip -Algorithm SHA256`，核對結果與 `SHA256SUMS.txt` 一致。這是原始碼包，需依下列步驟安裝相依套件；舊版附件只供歷史參考。
 
 ## 快速開始
 
@@ -79,10 +79,10 @@ flowchart LR
 - Windows；原生 DWG 流程需 AutoCAD 2026 Update 1.2 或更新版本（.NET 10）。
 - Python 與 pip；本次已在 Python 3.13.13 驗證。其他版本尚未驗證。
 - 建置原生 adapter 需要 .NET 10 SDK；目前專案目標為 `net10.0-windows`、x64。
-- 原生整合目前使用 `C:\Program Files\Autodesk\AutoCAD 2026`；其他安裝位置需調整整合程式與參考路徑。
-- Node.js 僅用於前端檢查及測試。
+- 原生整合預設使用 Windows 的 Program Files 下的 `Autodesk\AutoCAD 2026`。其他路徑、Core Console 語系與桌面 COM ProgID 可透過環境變數設定。詳見[原生 adapter](src/dwg-layer-standardizer/integrations/autocad-2026-native/README.md)。
+- 工作台執行本身不依賴 Node.js。已安裝介面有內容更新時，同步需使用 Node.js 執行語法檢查與核心測試。
 
-下載上方 v1.0.0-preview.4 ZIP 並解壓，進入包含 `README.md` 與 `src` 的 `LayerLab` 資料夾，於此開啟 PowerShell：
+下載上方 v1.0.0-preview.5 ZIP 並解壓，進入包含 `README.md` 與 `src` 的 `LayerLab` 資料夾，於此開啟 PowerShell：
 
 ```powershell
 python -m venv .venv
@@ -125,7 +125,7 @@ $env:CADLAYER_STANDARD = (Resolve-Path "src/dwg-layer-standardizer/standards/DEM
 
 匯入 DWG、完成映射核准後，點選「另存 DWG 並驗證」。系統依序以三個獨立 AutoCAD 程序寫入副本、重開清理來源層、再次重開驗證；成功後可儲存標準化 DWG。
 
-需要重用整層映射時，先啟動 AutoCAD 2026 桌面，確認沒有執行中的命令，再點選「匯出 DWS」。系統會在可丟棄的來源副本實際載入及套用 DWS、儲存，再由獨立 Core Console 對驗證副本清理仍存在的核准來源層，最後由另一個新程序重開驗證。通過後才提供 DWS 與驗證報告；可用 AutoCAD `LAYTRANS → Load` 載入。此選配不支援逐物件例外，DXF 也不提供 DWS。失敗時保留已驗證主 DWG，並顯示「DWG 已完成、DWS 未產生」。
+需要重用整層映射時，先啟動 AutoCAD 2026 桌面，確認工作階段閒置，再點選「產生 DWS」。系統會使用暫存的來源副本實際載入、套用及儲存，再由獨立 Core Console 清理並重開驗證。通過後，點選「另存已驗證 DWS」選擇儲存位置。此選配適用原生 DWG 的整層映射，可在 AutoCAD 以 `LAYTRANS → Load` 重用。DWS 驗證失敗時會顯示「DWG 已完成、DWS 未產生」。
 
 ## 命令列操作
 
@@ -147,13 +147,13 @@ python scripts/run.py convert --source input.dwg --inventory scan-job/inventory.
 | `CADLAYER_STANDARD` | 指定圖層標準 JSON |
 | `OPENAI_API_KEY` | 啟用可選的模型語意建議 |
 | `CADLAYER_AI_MODEL` | 指定模型；目前程式預設為 `gpt-5-mini` |
-| `CADLAYER_AI_BASE_URL` | 覆寫模型 API base URL |
+| `CADLAYER_AI_BASE_URL` | 覆寫模型 API 的最終 HTTPS 網址 |
 
 未設定 `CADLAYER_STANDARD` 時，工作台載入 `DEFAULT_STANDARD.json`。若要在快速開始環境改用預設標準，將環境變數路徑的 `DEMO_STANDARD.json` 改成 `DEFAULT_STANDARD.json`，然後重新啟動服務。範例截圖與驗證使用 DEMO 標準；預設標準中的非連續線型須已存在於待處理圖面，缺少時會停止轉換。
 
 標準格式為 `cad-layer-standard/v1`。ACI 範圍為 1–255，線寬單位為 1/100 mm；目標線型需存在於來源圖面。
 
-模型功能會傳送標準及有界的圖層證據，包括可能含有專案資訊的文字、圖塊與屬性樣本，不傳送原始 DWG。啟用前請確認這些資料可提供給設定的 API 服務。API 金鑰請透過環境變數設定。
+模型功能會傳送標準及有界的圖層證據。送出前會顯示目的地與證據範圍。文字及圖塊屬性值樣本預設省略，當次操作可勾選傳送。API 金鑰請透過環境變數設定。
 
 草稿儲存於目前瀏覽器及網址，不會跨裝置同步。重要決策請匯出映射留存。
 

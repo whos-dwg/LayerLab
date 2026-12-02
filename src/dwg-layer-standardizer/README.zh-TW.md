@@ -1,10 +1,10 @@
-# LayerLab v1.0.0-preview.4 操作手冊
+# LayerLab v1.0.0-preview.5 操作手冊
 
 以原生 DWG 為主的圖層盤點、人工審核與標準化 skill。DWG 由 AutoCAD 2026 原生處理；不會先轉成 DXF，也不會覆寫來源檔。DXF 僅保留為相容流程。
 
 ## 啟動工作台
 
-公開原始碼包請先依[首頁快速開始](../../README.md#快速開始)建立根目錄虛擬環境、安裝相依套件並以 uvicorn 啟動。目前公開下載入口為 [v1.0.0-preview.4 Release](https://github.com/whos-dwg/LayerLab/releases/tag/v1.0.0-preview.4)。原生 DWG 需要 AutoCAD 2026 Update 1.2 以上與 .NET 10 SDK；DXF 示範不需要這兩項。
+公開原始碼包請先依[首頁快速開始](../../README.md#快速開始)建立根目錄虛擬環境、安裝相依套件並以 uvicorn 啟動。目前公開下載入口為 [v1.0.0-preview.5 Release](https://github.com/whos-dwg/LayerLab/releases/tag/v1.0.0-preview.5)。原生 DWG 需要 AutoCAD 2026 Update 1.2 以上與 .NET 10 SDK；DXF 示範不需要這兩項。
 
 已安裝且完成同步設定的 skill 可雙擊 `start-layerlab.bat`，或在 `src/dwg-layer-standardizer` 目錄、使用已安裝相依套件的 Python 執行：
 
@@ -25,19 +25,19 @@ python scripts/run.py serve --port 8765 --open-browser
 本機安裝可用以下命令連結此 Git 專案，並指定使用者核准的正式標準：
 
 ```powershell
-python scripts/sync_ui.py install --repo "C:\Projects\LayerLab" --target "$env:USERPROFILE\.codex\skills\dwg-layer-standardizer" --standard "正式標準.json"
+python scripts/sync_ui.py install --repo ../.. --target "$env:USERPROFILE\.codex\skills\dwg-layer-standardizer" --standard "正式標準.json"
 ```
 
-設定完成後，commit、merge／pull、切換分支或版本會觸發 Git hook。`scripts/run.py serve` 和雙擊啟動器在啟動前也會補做檢查。同步只取 Git HEAD 已提交的介面與同步檢查程式；未提交的試作不會被安裝。更新先做 JavaScript 語法檢查及已提交的核心測試，再備份舊檔、逐檔核對雜湊，最後發布入口 HTML。HTML 的資產版本會使用 commit 編號，避免舊快取。同步失敗會保留／復原原版並回報錯誤；不會自動推送 Git。
+設定完成後，commit、merge／pull、切換分支或版本會觸發 Git hook。`scripts/run.py serve` 和雙擊啟動器在啟動前也會補做檢查。同步取自 Git HEAD 已提交的內容。介面有實質更新時，需要 Node.js 執行 JavaScript 語法檢查及同一提交的核心測試。當差異只有後端或 HTML 的提交版本標記時，無 Node.js 也能同步。更新前會備份舊檔，逐檔核對雜湊，最後發布入口 HTML。
 
-同步包含介面、`cadlayer/app.py` API 入口與同步檢查程式；不包含其他 CAD 引擎模組、`standards/`、`.venv/` 或工作資料。安裝時會替啟動器加上同步檢查。舊檔保存在已安裝目錄的 `.layerlab-ui-backups/`，每次附有 manifest。既有 Git hooks 不會被自動取代。
+同步包含介面、API 入口、同步腳本和相依的 CAD 執行檔案。已自訂的 CAD 模組會保留，並回報需處理的檔案。標準、虛擬環境與工作資料維持原位。安裝時會替啟動器加上同步檢查。舊檔保存在已安裝目錄的 `.layerlab-ui-backups/`，每次附有 manifest。同步鎖會保護仍在執行的程序，並於下次執行自動回收已退出程序的鎖。
 
 已安裝目錄的 `.layerlab-sync.json` 保存來源專案與正式標準路徑。正式標準直接讀取該路徑，介面同步不複製或覆寫它；找不到設定的正式標準時停止啟動，不會退回示範標準。明確設定的 `CADLAYER_STANDARD` 仍可覆寫預設。尚未連結安裝副本的獨立專案維持原本的示範模式。
 
-手動補做同步：`python scripts/sync_ui.py sync --repo "C:\Projects\LayerLab"`。
+手動補做同步：`python scripts/sync_ui.py sync --repo ../..`。
 同步流程測試：在專案根目錄執行 `python -m unittest discover -s tools -p test_ui_sync.py -v`。
 
-Git hooks 優先使用專案虛擬環境的 Python。同步工具會檢查可執行的 Git；Windows 啟動入口失效時可使用同套 Git 或 Codex 執行環境內的實際執行檔，不修改系統 PATH。
+Git hooks 優先使用專案虛擬環境的 Python。`LAYERLAB_GIT` 可指定 Git 執行檔。未指定時從 PATH 尋找，Windows 也會嘗試同套 Git 的直接執行檔和備用執行環境。`LAYERLAB_RUNTIME_ROOT` 可指定備用環境的 dependencies 目錄。啟動器優先讀取套件內的 `.layerlab-sync.json`，其次讀取 `LAYERLAB_SYNC_CONFIG`，最後查找 `CODEX_HOME` 或使用者的預設 Codex 安裝目錄。
 
 ## 名稱與內容判讀
 
@@ -48,6 +48,7 @@ Git hooks 優先使用專案虛擬環境的 Python。同步工具會檢查可執
 圖層名稱以不分大小寫的完整詞段對應標準名稱或別名後綴，例如 `A-WALL-BW`、`A-WALL-DW` → `A-wall`；未帶明確專業前綴的 `DOOR`、`HATCH` 分別優先對應 `A-door`、`A-hatch`。明確的 `LA-`、`RC-` 等前綴仍保留所屬範圍，多段後綴以較完整的用途為準，不以任意子字串或拼字近似強行指定。
 
 依使用者指定規則，`rc`、`RC牆` → `A-wall`，`SITE`、`挑空`、`TEXT` → `A-text`。目標名稱及大小寫以當前核准標準為準；指定目標不存在時保持待判讀。
+自訂標準可用 `recognition.layer_conventions` 提供自己的整名對照，也可設定逐物件來源用途及目標圖層。舊標準會沿用既有預設。欄位說明見[資料契約](references/CONTRACTS.md)。
 
 名稱無直接對應時，綜合物件組成、具名圖塊與其占比、幾何抽樣判讀。少數具名圖塊、匿名圖塊、一般線段或狹長矩形不能單獨代表整層用途；內容衝突或證據不足時保留待判讀。文字與尺寸物件分別尋找一般文字層與尺寸層，不因類別同為 annotation 而混同。
 
@@ -55,7 +56,7 @@ Git hooks 優先使用專案虛擬環境的 Python。同步工具會檢查可執
 
 ## 模型語意判定
 
-設定 `OPENAI_API_KEY` 後，工作台會啟用「模型判定」。可選用 `CADLAYER_AI_MODEL` 指定模型（預設 `gpt-5-mini`），並以 `CADLAYER_AI_BASE_URL` 覆寫 API base URL。只會傳送有界的圖層盤點證據與正式標準，不會傳送原始 DWG。每次結果會保存獨立稽核 JSON；模型建議仍須由使用者明確採用。
+設定 `OPENAI_API_KEY` 後，工作台會啟用「模型判定」。可用 `CADLAYER_AI_MODEL` 指定模型，預設為 `gpt-5-mini`。使用 `CADLAYER_AI_BASE_URL` 時，請填寫服務的最終 HTTPS 網址。工作台會在送出前顯示目的地與證據範圍。原始文字及圖塊屬性值樣本預設省略，可為當次操作勾選。每次結果會保存獨立稽核 JSON，模型建議仍須人工採用。
 
 介面可匯入 `.dwg`、`.dxf` 或 `cad-layer-inventory/v1` JSON。初次顯示的建議不是核准結果；所有非保護來源層必須由使用者明確選擇「映射」或「保留」。
 
@@ -94,9 +95,11 @@ Git hooks 優先使用專案虛擬環境的 Python。同步工具會檢查可執
 - 映射到不同目標、且不再被物件或其他映射引用的來源圖層會被移除；同名屬性更新、受保護層及物件層級保留例外不刪除；
 - 任一門檻失敗即刪除未驗證的 DWG 輸出。
 
-完成畫面以通過 Save/Reopen 的標準化 DWG 為主要成果，另提供「匯出 DWS」選配按鈕。DWS 保存本次已核准的來源層→標準層映射及使用到的目標圖層屬性，供後續在 AutoCAD `LAYTRANS → Load` 重用；它不取代 DWG。產生 DWS 時必須有一個已啟動、目前沒有執行中命令的 AutoCAD 2026 桌面工作階段。系統只會暫開可丟棄的來源副本，實際載入並套用 DWS、儲存副本，再由新的 Core Console 程序有界清理仍存在的核准來源層，最後以另一個程序重開核對；原本的使用者文件會重新啟用且不會被儲存或關閉。
+完成畫面以通過 Save/Reopen 的標準化 DWG 為主要成果。點選「產生 DWS」後，待 AutoCAD 完成載入驗證，再用「另存已驗證 DWS」選擇儲存位置。DWS 保存本次已核准的映射與目標圖層屬性，可在 AutoCAD `LAYTRANS → Load` 重用。系統優先連接閒置的 AutoCAD 2026 桌面；無法連接時會啟動本次工作專用的背景 AutoCAD，完成或逾時後只清理該專用程序。系統會在暫存的來源副本實際載入、套用及儲存，再透過獨立 Core Console 清理並重開核對。使用既有桌面時，暫存副本關閉後會重新啟用原本的圖面。背景備援的契約檢查已通過，完整 CAD 實檔驗收範圍見首頁驗證紀錄。
 
-DWS 成功會產生 `*_layer_mapping.dws` 與 `dws-validation.json`；報告必須包含 `actual_autocad_load: true`，並確認映射來源圖層已在翻譯後移除。若桌面 AutoCAD 忙碌、DWS 載入／套用／重開驗證失敗，未驗證的 DWS 會被移除，畫面顯示「DWG 已完成、DWS 未產生」，已通過的主要 DWG 維持成功。
+瀏覽器在草稿成功寫入後保留最近 20 份。若草稿使用自訂標準，恢復時可選擇原標準 JSON 核對指紋。工作台的「清理暫存」會列出閒置滿 30 天的工作及圖檔成果標示，供選取確認。請先另存要保留的圖檔。來源暫存清理後，對應的瀏覽器草稿會標示「來源暫存已清理」，仍可備份 JSON 或手動刪除。
+
+DWS 成功會產生 `*_layer_mapping.dws` 與 `dws-validation.json`；報告必須包含 `actual_autocad_load: true`，並確認映射來源圖層已在翻譯後移除。若桌面與背景 AutoCAD 均無法完成工作，或 DWS 載入／套用／重開驗證失敗，未驗證的 DWS 會被移除，畫面顯示「DWG 已完成、DWS 未產生」，已通過的主要 DWG 維持成功。
 
 統一命令列入口（從 `src/dwg-layer-standardizer` 執行；根目錄 venv 使用者請以 `..\..\.venv\Scripts\python.exe` 取代 `python`）：
 
